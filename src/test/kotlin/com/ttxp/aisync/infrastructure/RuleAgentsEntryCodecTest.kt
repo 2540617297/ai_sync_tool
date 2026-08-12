@@ -1,0 +1,120 @@
+package com.ttxp.aisync.infrastructure
+
+import com.ttxp.aisync.domain.RuleApplicationScope
+import com.ttxp.aisync.domain.RuleRoutingHeadingLevel
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+/** 验证无逐 Rule 标记的 AGENTS 辅助入口具有稳定 Hash 和保守降级发现行为。 */
+class RuleAgentsEntryCodecTest {
+    private val codec = RuleAgentsEntryCodec()
+
+    /** 相同逻辑字段在路径分隔符和概要换行不同的情况下仍生成相同入口身份。 */
+    @Test
+    fun `encodes deterministic entry with normalized path and summary`() {
+        val first = codec.encode(
+            title = " Java 编码规范 ",
+            summary = "修改 Java 源码时适用\n的注释要求。",
+            referencePath = ".codex\\guidance\\java--01hxyz.md",
+        )
+        val second = codec.encode(
+            title = "Java 编码规范",
+            summary = "修改 Java 源码时适用 的注释要求。",
+            referencePath = ".codex/guidance/java--01hxyz.md",
+        )
+
+        assertEquals(first.contentHash, second.contentHash)
+        assertEquals(first.markdown, second.markdown)
+        assertTrue(!first.markdown.contains("处理相关任务前，必须完整读取并遵守"))
+    }
+
+    /** 必输范围写入强制读取提示，并与默认范围形成不同入口 Hash。 */
+    @Test
+    fun `required scope emits mandatory guidance sentence and changes hash`() {
+        val defaultEntry = codec.encode("Java 规范", "修改 Java 时适用。", ".codex/guidance/java.md")
+        val requiredEntry = codec.encode(
+            "Java 规范",
+            "修改 Java 时适用。",
+            ".codex/guidance/java.md",
+            RuleApplicationScope.REQUIRED,
+        )
+
+        assertTrue(requiredEntry.markdown.contains("处理相关任务前，必须完整读取并遵守："))
+        assertTrue(defaultEntry.contentHash != requiredEntry.contentHash)
+    }
+
+    /** 一级、二级、三级标题生成对应 Markdown 前缀，并形成不同的入口逻辑 Hash。 */
+    @Test
+    fun `heading level controls markdown prefix and entry identity`() {
+        val level1 = codec.encode(
+            title = "Java 规范",
+            summary = "修改 Java 时适用。",
+            referencePath = ".codex/guidance/java.md",
+            headingLevel = RuleRoutingHeadingLevel.LEVEL_1,
+        )
+        val level2 = codec.encode(
+            title = "Java 规范",
+            summary = "修改 Java 时适用。",
+            referencePath = ".codex/guidance/java.md",
+            headingLevel = RuleRoutingHeadingLevel.LEVEL_2,
+        )
+        val level3 = codec.encode(
+            title = "Java 规范",
+            summary = "修改 Java 时适用。",
+            referencePath = ".codex/guidance/java.md",
+            headingLevel = RuleRoutingHeadingLevel.LEVEL_3,
+        )
+
+        assertTrue(level1.markdown.startsWith("# Java 规范\n"))
+        assertTrue(level2.markdown.startsWith("## Java 规范\n"))
+        assertTrue(level3.markdown.startsWith("### Java 规范\n"))
+        assertTrue(setOf(level1.contentHash, level2.contentHash, level3.contentHash).size == 3)
+    }
+
+    /** manifest 缺失时依次识别完整条目、人工改写后的稳定 ref、标题概要和真正缺失。 */
+    @Test
+    fun `discovers existing entry conservatively without manifest`() {
+        val desired = codec.encode("数据库规范", "修改迁移脚本时适用。", ".codex/guidance/database--01.md")
+
+        assertEquals(RuleAgentsEntryDiscovery.EXACT_ENTRY, codec.discover(desired.markdown, desired))
+        assertEquals(
+            RuleAgentsEntryDiscovery.REFERENCE_PATH,
+            codec.discover("人工标题\n\n[规则](.codex/guidance/database--01.md)", desired),
+        )
+        assertEquals(
+            RuleAgentsEntryDiscovery.TITLE_AND_SUMMARY,
+            codec.discover("数据库规范\n\n修改迁移脚本时适用。", desired),
+        )
+        assertEquals(RuleAgentsEntryDiscovery.MISSING, codec.discover("# 项目说明", desired))
+    }
+
+    /** 绝对路径和父目录跳转不能被渲染为项目 AGENTS 引用。 */
+    @Test
+    fun `rejects unsafe reference paths`() {
+        assertFailsWith<IllegalArgumentException> { codec.encode("规则", "概要", "../outside.md") }
+        assertFailsWith<IllegalArgumentException> { codec.encode("规则", "概要", "C:/outside.md") }
+    }
+
+    /** 有历史时只替换唯一旧条目；manifest 缺失时仅真正缺失才追加，人工现场不会被重复写入。 */
+    @Test
+    fun `plans conservative append replace and manual preservation`() {
+        val old = codec.encode("旧标题", "旧概要", ".codex/guidance/java--01.md")
+        val desired = codec.encode("新标题", "新概要", ".codex/guidance/java--01.md")
+
+        val replaced = codec.planMutation("# 项目\n\n${old.markdown}", old, desired)
+        assertEquals(RuleAgentsMutationType.REPLACE, replaced.type)
+        assertTrue(replaced.desiredText.contains("# 新标题"))
+
+        val manual = codec.planMutation("# 人工入口\n\n[规则](.codex/guidance/java--01.md)", old, desired)
+        assertEquals(RuleAgentsMutationType.PRESERVE_MANUAL, manual.type)
+
+        val discovered = codec.planMutation("# 人工入口\n\n[规则](.codex/guidance/java--01.md)", null, desired)
+        assertEquals(RuleAgentsMutationType.DISCOVERED, discovered.type)
+
+        val appended = codec.planMutation("# 项目", null, desired)
+        assertEquals(RuleAgentsMutationType.APPEND, appended.type)
+        assertTrue(appended.desiredText.contains("# 新标题"))
+    }
+}

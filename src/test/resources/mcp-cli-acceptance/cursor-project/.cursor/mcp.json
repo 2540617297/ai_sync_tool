@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "ai-sync-acceptance": {
+      "command": "ai-sync-mcp-placeholder"
+    }
+  }
+}

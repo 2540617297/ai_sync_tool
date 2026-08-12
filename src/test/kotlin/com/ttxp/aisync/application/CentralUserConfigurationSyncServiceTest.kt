@@ -1,0 +1,284 @@
+package com.ttxp.aisync.application
+
+import com.ttxp.aisync.domain.ArtifactType
+import com.ttxp.aisync.domain.CodexSkillDirectory
+import com.ttxp.aisync.domain.CursorSkillDirectory
+import com.ttxp.aisync.domain.FileChangeType
+import com.ttxp.aisync.domain.SkillVariantFileChangeType
+import com.ttxp.aisync.domain.SyncOperationType
+import com.ttxp.aisync.domain.SyncState
+import com.ttxp.aisync.domain.ToolType
+import com.ttxp.aisync.domain.UserConfigurationArtifact
+import com.ttxp.aisync.infrastructure.CentralRegistryStorage
+import com.ttxp.aisync.infrastructure.FileHasher
+import com.ttxp.aisync.infrastructure.McpSafeConfigurationWriter
+import com.ttxp.aisync.infrastructure.database.SqliteCentralArtifactRepository
+import com.ttxp.aisync.infrastructure.database.SqliteDatabase
+import java.nio.file.Files
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/**
+ * 验证中央 Skill 到用户级目标的一次性规划、原子写入与执行前并发保护。
+ *
+ * 测试使用隔离临时用户目录和中央仓储，不访问开发机真实 Codex/Cursor/Claude 配置。
+ */
+class CentralUserConfigurationSyncServiceTest {
+    /**
+     * 场景：中央 Skill 在 Codex 用户目录中缺失，执行后再次规划应为 IN_SYNC；之后用户手工修改，
+     * 旧计划必须失效，未携带本次计划接管授权的新计划也不能覆盖该目录。
+     */
+    @Test
+    fun `plans creates and protects changed user skill`() {
+        val temp = Files.createTempDirectory("ai-sync-central-user-skill")
+        try {
+            val userHome = Files.createDirectories(temp.resolve("user"))
+            val source = Files.createDirectories(userHome.resolve("source/review"))
+            Files.writeString(source.resolve("SKILL.md"), "---\nname: review\n---\n# central")
+            val hasher = FileHasher()
+            val central = CentralArtifactService(
+                repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
+                storage = CentralRegistryStorage(temp.resolve("registry")),
+            )
+            val imported = central.importUserSkill(
+                source = UserConfigurationArtifact(
+                    name = "review",
+                    type = ArtifactType.SKILL,
+                    tools = setOf(ToolType.CODEX),
+                    path = source,
+                    contentFingerprint = hasher.hash(source),
+                    recognitionReason = "测试中央来源",
+                ),
+                userHome = userHome,
+            )
+            val service = CentralUserConfigurationSyncService(
+                centralArtifactService = central,
+                userHome = userHome,
+                codexSkillDirectory = CodexSkillDirectory.DOT_CODEX,
+                cursorSkillDirectory = CursorSkillDirectory.DOT_CURSOR,
+                backupsRoot = temp.resolve("backups"),
+            )
+
+            val createPlan = service.plan(imported.artifact.id, ArtifactType.SKILL, ToolType.CODEX)
+            assertEquals(SyncState.MISSING, createPlan.state)
+            assertEquals(SyncOperationType.CREATE, createPlan.operationType)
+            assertEquals(listOf(FileChangeType.ADD), createPlan.fileDiffs.map { diff -> diff.changeType })
+            val preview = service.buildSkillDiffPreview(createPlan)
+            assertEquals(listOf(SkillVariantFileChangeType.ONLY_LEFT), preview.map { diff -> diff.changeType })
+
+            val createResult = service.execute(createPlan, allowUnmanagedOverwrite = false)
+            assertTrue(createResult.changed)
+            val targetFile = userHome.resolve(".codex/skills/review/SKILL.md")
+            assertTrue(Files.isRegularFile(targetFile))
+            assertEquals(SyncState.IN_SYNC, service.plan(imported.artifact.id, ArtifactType.SKILL, ToolType.CODEX).state)
+
+            val noChange = service.execute(
+                service.plan(imported.artifact.id, ArtifactType.SKILL, ToolType.CODEX),
+                allowUnmanagedOverwrite = false,
+            )
+            assertFalse(noChange.changed)
+
+            val confirmedSnapshot = service.plan(imported.artifact.id, ArtifactType.SKILL, ToolType.CODEX)
+            Files.writeString(targetFile, "---\nname: review\n---\n# local edit")
+            assertFailsWith<IllegalArgumentException> {
+                service.execute(confirmedSnapshot, allowUnmanagedOverwrite = true)
+            }
+            val unmanaged = service.plan(imported.artifact.id, ArtifactType.SKILL, ToolType.CODEX)
+            assertEquals(SyncState.UNMANAGED, unmanaged.state)
+            assertFailsWith<IllegalArgumentException> {
+                service.execute(unmanaged, allowUnmanagedOverwrite = false)
+            }
+
+            val takeover = service.execute(unmanaged, allowUnmanagedOverwrite = true)
+            assertTrue(takeover.changed)
+            assertTrue(takeover.backupPath != null && Files.isDirectory(takeover.backupPath))
+            assertTrue(Files.readString(targetFile).contains("# central"))
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：Cursor 用户共享配置已有其它 Server 和未知顶层字段，中央 MCP 首次投放后又发生同名
+     * Server 本地漂移。
+     *
+     * 预期：首次同步只新增目标 Server；其它内容保持存在。漂移后必须携带本次计划接管授权，接管仍只更新同名
+     * Server，并生成旧共享配置备份。
+     */
+    @Test
+    fun `updates one user mcp server without replacing shared configuration`() {
+        val temp = Files.createTempDirectory("ai-sync-central-user-mcp")
+        try {
+            val userHome = Files.createDirectories(temp.resolve("user"))
+            val importFile = temp.resolve("central-mcp.json")
+            Files.writeString(importFile, """{"mcpServers":{"docs":{"command":"docs-mcp"}}}""")
+            val central = CentralArtifactService(
+                repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
+                storage = CentralRegistryStorage(temp.resolve("registry")),
+            )
+            val candidate = central.prepareMcpFileImport(importFile).single()
+            val imported = central.importMcpFileCandidate(candidate)
+            val target = userHome.resolve(".cursor/mcp.json")
+            Files.createDirectories(target.parent)
+            Files.writeString(
+                target,
+                """{"theme":"keep","mcpServers":{"other":{"command":"other-mcp"}}}""",
+            )
+            val service = CentralUserConfigurationSyncService(
+                centralArtifactService = central,
+                userHome = userHome,
+                backupsRoot = temp.resolve("skill-backups"),
+                mcpWriter = McpSafeConfigurationWriter(backupRoot = temp.resolve("mcp-backups")),
+            )
+
+            val createPlan = service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CURSOR)
+            assertEquals(SyncState.MISSING, createPlan.state)
+            val created = service.execute(createPlan, allowUnmanagedOverwrite = false)
+            assertTrue(created.changed)
+            val installed = Files.readString(target)
+            assertTrue(installed.contains("\"theme\""))
+            assertTrue(installed.contains("\"other\""))
+            assertTrue(installed.contains("\"docs\""))
+            assertEquals(SyncState.IN_SYNC, service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CURSOR).state)
+
+            Files.writeString(
+                target,
+                """{"theme":"keep","mcpServers":{"other":{"command":"other-mcp"},"docs":{"command":"local-docs"}}}""",
+            )
+            val unmanaged = service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CURSOR)
+            assertEquals(SyncState.UNMANAGED, unmanaged.state)
+            assertTrue(unmanaged.mcpDifferences.isNotEmpty())
+            assertFailsWith<IllegalArgumentException> {
+                service.execute(unmanaged, allowUnmanagedOverwrite = false)
+            }
+            val takeover = service.execute(unmanaged, allowUnmanagedOverwrite = true)
+            assertTrue(takeover.changed)
+            assertTrue(takeover.backupPath != null && Files.isRegularFile(takeover.backupPath))
+            val replaced = Files.readString(target)
+            assertTrue(replaced.contains("\"theme\""))
+            assertTrue(replaced.contains("\"other\""))
+            assertTrue(replaced.contains("docs-mcp"))
+            assertFalse(replaced.contains("local-docs"))
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：Cursor 用户级 `~/.cursor/mcp.json` 已存在但内容为空（宿主常见占位文件）。
+     *
+     * 预期：计划为 MISSING/CREATE；执行后成功局部写入目标 Server，状态变为 IN_SYNC，不再因
+     * “根节点必须是对象”失败。
+     */
+    @Test
+    fun `creates user cursor mcp into blank existing mcp json`() {
+        val temp = Files.createTempDirectory("ai-sync-central-user-blank-mcp")
+        try {
+            val userHome = Files.createDirectories(temp.resolve("user"))
+            val importFile = temp.resolve("central-mcp.json")
+            Files.writeString(importFile, """{"mcpServers":{"flux-db-router":{"command":"flux-mcp"}}}""")
+            val central = CentralArtifactService(
+                repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
+                storage = CentralRegistryStorage(temp.resolve("registry")),
+            )
+            val imported = central.importMcpFileCandidate(central.prepareMcpFileImport(importFile).single())
+            val target = userHome.resolve(".cursor/mcp.json")
+            Files.createDirectories(target.parent)
+            Files.writeString(target, "")
+            val service = CentralUserConfigurationSyncService(
+                centralArtifactService = central,
+                userHome = userHome,
+                backupsRoot = temp.resolve("skill-backups"),
+                mcpWriter = McpSafeConfigurationWriter(backupRoot = temp.resolve("mcp-backups")),
+            )
+
+            val createPlan = service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CURSOR)
+            assertEquals(SyncState.MISSING, createPlan.state)
+            assertEquals(SyncOperationType.CREATE, createPlan.operationType)
+
+            val created = service.execute(createPlan, allowUnmanagedOverwrite = false)
+            assertTrue(created.changed)
+            assertTrue(Files.readString(target).contains("flux-db-router"))
+            assertEquals(SyncState.IN_SYNC, service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CURSOR).state)
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：同一个中央 MCP 先同步到 Cursor，再同步到会补 `enabled=true` 的 Codex，随后 Codex 被
+     * 用户改为不同命令，Claude 用户配置始终未创建。
+     *
+     * 预期：两种工具的协议表示不同但首次都显示已同步；实际命令漂移后 Codex 才显示有差异。任一
+     * 工具配置损坏只让该工具变为无法判断，不影响其它工具，也不泄露解析异常中的潜在配置正文。
+     */
+    @Test
+    fun `inspects all user mcp targets with server level canonical comparison`() {
+        val temp = Files.createTempDirectory("ai-sync-user-mcp-inspection")
+        try {
+            val userHome = Files.createDirectories(temp.resolve("user"))
+            val importFile = temp.resolve("central-mcp.json")
+            Files.writeString(importFile, """{"mcpServers":{"docs":{"command":"docs-mcp"}}}""")
+            val central = CentralArtifactService(
+                repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
+                storage = CentralRegistryStorage(temp.resolve("registry")),
+            )
+            val imported = central.importMcpFileCandidate(central.prepareMcpFileImport(importFile).single())
+            val service = CentralUserConfigurationSyncService(
+                centralArtifactService = central,
+                userHome = userHome,
+                backupsRoot = temp.resolve("skill-backups"),
+                mcpWriter = McpSafeConfigurationWriter(backupRoot = temp.resolve("mcp-backups")),
+            )
+
+            // 通过正式执行器生成 Cursor 同步副本，确保测试格式与生产 writer 完全一致。
+            service.execute(
+                service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CURSOR),
+                allowUnmanagedOverwrite = false,
+            )
+            service.execute(
+                service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CODEX),
+                allowUnmanagedOverwrite = false,
+            )
+            assertEquals(
+                SyncState.IN_SYNC,
+                service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CODEX).state,
+                "Codex 显式 enabled=true 与中央未声明状态具有相同运行语义",
+            )
+
+            val initiallySynced = service.inspectMcpUserSyncStates()
+            val initialStates = initiallySynced.statesByArtifact.getValue(imported.artifact.id)
+            assertEquals(CentralUserMcpSyncState.SYNCED, initialStates[ToolType.CURSOR])
+            assertEquals(CentralUserMcpSyncState.SYNCED, initialStates[ToolType.CODEX])
+            assertEquals(CentralUserMcpSyncState.NOT_SYNCED, initialStates[ToolType.CLAUDE])
+
+            val codexTarget = userHome.resolve(".codex/config.toml")
+            Files.writeString(codexTarget, "[mcp_servers.docs]\ncommand = \"local-docs\"\n")
+
+            val inspected = service.inspectMcpUserSyncStates()
+            val states = inspected.statesByArtifact.getValue(imported.artifact.id)
+            assertEquals(CentralUserMcpSyncState.SYNCED, states[ToolType.CURSOR])
+            assertEquals(CentralUserMcpSyncState.DIFFERENT, states[ToolType.CODEX])
+            assertEquals(CentralUserMcpSyncState.NOT_SYNCED, states[ToolType.CLAUDE])
+            assertTrue(inspected.warnings.isEmpty())
+
+            Files.writeString(userHome.resolve(".cursor/mcp.json"), "not-json secret-token")
+            val unreadable = service.inspectMcpUserSyncStates()
+            assertEquals(
+                CentralUserMcpSyncState.UNAVAILABLE,
+                unreadable.statesByArtifact.getValue(imported.artifact.id)[ToolType.CURSOR],
+            )
+            assertTrue(unreadable.warnings.single().startsWith("Cursor 用户级 MCP 配置暂时无法比较"))
+            assertFalse(unreadable.warnings.single().contains("secret-token"))
+            assertEquals(
+                CentralUserMcpSyncState.DIFFERENT,
+                unreadable.statesByArtifact.getValue(imported.artifact.id)[ToolType.CODEX],
+            )
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+}

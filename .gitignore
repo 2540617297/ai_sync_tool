@@ -1,0 +1,75 @@
+# Gradle、Kotlin 与编译输出：这些内容可由源码重新生成，不应进入版本库。
+.gradle/
+.kotlin/
+build/
+out/
+bin/
+
+# IDE 与编辑器的用户级工作区配置，避免提交本机路径、运行配置和个人偏好。
+.idea/
+.vscode/
+.fleet/
+.settings/
+*.iml
+.classpath
+.project
+
+# 操作系统生成的无关文件。
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# 日志、崩溃转储与诊断文件，可能包含本机路径、参数或运行时敏感数据。
+*.log
+*.hprof
+*.dmp
+hs_err_pid*
+replay_pid*
+
+# 本地环境与覆盖配置。示例模板允许提交，但任何实际环境文件均默认忽略。
+.env
+.env.*
+!.env.example
+!.env.*.example
+local.properties
+*.local.properties
+application-local.properties
+application-local.yml
+application-local.yaml
+.ai-sync-tool-settings.properties
+
+# 私钥、证书容器和常见凭据文件。公钥证书若需发布，应经过人工确认后使用强制添加。
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+**/credentials.json
+**/credentials.properties
+**/secrets.json
+**/secrets.properties
+**/auth.json
+
+# SQLite 与应用运行数据。数据库及其 WAL 文件可能含项目路径、配置快照或密钥引用。
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+/.ai-sync-tool/
+/runtime/
+/state/
+/backups/
+/registry/
+
+# 本地打包与发布暂存目录；正式发布产物应通过 GitHub Release 分发。
+/dist/
+/release/
+/artifacts/
+*.exe
+*.msi
