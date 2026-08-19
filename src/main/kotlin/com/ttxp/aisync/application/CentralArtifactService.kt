@@ -24,6 +24,8 @@ import com.ttxp.aisync.domain.SkillVariantSource
 import com.ttxp.aisync.domain.McpServerOccurrence
 import com.ttxp.aisync.domain.McpSourceFilePreview
 import com.ttxp.aisync.domain.McpFileImportCandidate
+import com.ttxp.aisync.domain.McpEnvFileValueChoice
+import com.ttxp.aisync.domain.McpEnvFileImportPlan
 import com.ttxp.aisync.domain.McpConfigurationDocument
 import com.ttxp.aisync.domain.McpCentralComparison
 import com.ttxp.aisync.domain.McpCentralUserComparison
@@ -53,6 +55,10 @@ import com.ttxp.aisync.infrastructure.FileHasher
 import com.ttxp.aisync.infrastructure.LocalFolderOpener
 import com.ttxp.aisync.infrastructure.McpCanonicalCodec
 import com.ttxp.aisync.infrastructure.McpConfigurationParser
+import com.ttxp.aisync.infrastructure.McpEnvFileConverter
+import com.ttxp.aisync.infrastructure.McpUserEnvironmentValue
+import com.ttxp.aisync.infrastructure.UserEnvironmentVariableStore
+import com.ttxp.aisync.infrastructure.WindowsUserEnvironmentVariableStore
 import com.ttxp.aisync.infrastructure.McpSemanticFingerprint
 import com.ttxp.aisync.infrastructure.McpTargetCompatibilityPolicy
 import com.ttxp.aisync.infrastructure.ManagedRuleSnapshotCodec
@@ -110,6 +116,8 @@ class CentralArtifactService(
     private val mcpConfigurationParser: McpConfigurationParser = McpConfigurationParser(),
     private val mcpCanonicalCodec: McpCanonicalCodec = McpCanonicalCodec(),
     private val mcpSemanticFingerprint: McpSemanticFingerprint = McpSemanticFingerprint(mcpCanonicalCodec),
+    private val mcpEnvFileConverter: McpEnvFileConverter = McpEnvFileConverter(),
+    private val userEnvironmentVariableStore: UserEnvironmentVariableStore = WindowsUserEnvironmentVariableStore(),
     private val mcpDifferenceService: McpDifferenceService = McpDifferenceService(),
     private val mcpSecretRefInspector: McpSecretRefInspector = McpSecretRefInspector(),
     private val ruleConfigurationParser: RuleConfigurationParser = RuleConfigurationParser(),
@@ -176,6 +184,38 @@ class CentralArtifactService(
                 .thenBy { it.projectName.lowercase(Locale.ROOT) }
                 .thenBy { it.tool.ordinal },
         )
+
+    /**
+     * 只读识别已登记项目 MCP 配置相对最近扫描缓存发生的文件级变化。
+     *
+     * 该检查只计算扫描缓存中已经登记为 MCP 的共享配置文件 Hash，不遍历项目目录、不解析配置正文，
+     * 也不更新 SQLite。文件被删除、变为不可读或 Hash 计算失败同样视为缓存变化，交由 UI 提示用户
+     * 明确确认后再调用 [ProjectWorkspaceService.refreshProject] 完整刷新对应项目。按项目聚合可避免同一
+     * 项目包含多个工具配置时弹出多个确认动作。
+     *
+     * @return 按项目名稳定排序的缓存变化；无变化时返回空列表。结果不包含配置正文或密钥值。
+     */
+    fun inspectMcpProjectScanCacheChanges(): List<McpProjectScanCacheChange> = repository
+        .listArtifactOccurrences(ArtifactType.MCP)
+        .groupBy { occurrence -> occurrence.projectId to occurrence.projectName }
+        .mapNotNull { (projectIdentity, occurrences) ->
+            val changedPaths = occurrences
+                .distinctBy { occurrence -> occurrence.path.toAbsolutePath().normalize() }
+                .filter { occurrence ->
+                    // 无法重新证明当前 Hash 时必须按“已变化”处理，不能把读取失败误报成缓存仍可信。
+                    runCatching { fileHasher.hash(occurrence.path) }.getOrNull() != occurrence.checksum
+                }
+                .map { occurrence -> occurrence.path.toAbsolutePath().normalize() }
+                .sortedBy(Path::toString)
+            changedPaths.takeIf { paths -> paths.isNotEmpty() }?.let {
+                McpProjectScanCacheChange(
+                    projectId = projectIdentity.first,
+                    projectName = projectIdentity.second,
+                    changedPaths = changedPaths,
+                )
+            }
+        }
+        .sortedBy { change -> change.projectName.lowercase(Locale.ROOT) }
 
     /**
      * 解析扫描缓存中的全部 Rule 副本，供制品库展示来源、Overlay 和兼容性告警。
@@ -349,7 +389,16 @@ class CentralArtifactService(
             .map { (identity, occurrences) ->
                 val candidateHash = identity.third
                 val exactActive = managed.firstOrNull { item ->
-                    item.server?.let(mcpSemanticFingerprint::calculate) == candidateHash
+                    val centralServer = item.server ?: return@firstOrNull false
+                    mcpSemanticFingerprint.calculate(centralServer) == candidateHash ||
+                        occurrences.any { occurrence ->
+                            mcpEnvFileConverter.isImportEquivalent(
+                                source = occurrence.server,
+                                configurationPath = occurrence.sourcePath,
+                                central = centralServer,
+                                semanticFingerprint = mcpSemanticFingerprint,
+                            )
+                        }
                 }
                 val sameName = managed.firstOrNull { it.artifact.normalizedName == identity.first }
                 val exactHistory = managed.firstOrNull { item ->
@@ -399,13 +448,42 @@ class CentralArtifactService(
         val parsed = mcpConfigurationParser.parse(sourceTool, path)
         require(parsed.document.servers.isNotEmpty()) { "所选文件中没有可导入的 MCP Server" }
         return parsed.document.servers.map { server ->
+            val envFilePlan = mcpEnvFileConverter.inspect(server, path)
             McpFileImportCandidate(
                 sourcePath = path,
                 sourceTool = sourceTool,
                 server = server,
-                warnings = parsed.warnings,
+                warnings = parsed.warnings + if (envFilePlan != null) {
+                    listOf("检测到 Cursor envFile；导入前需要为每个变量选择值、用户环境变量或忽略。")
+                } else {
+                    emptyList()
+                },
+                envFilePlan = envFilePlan,
             )
         }
+    }
+
+    /**
+     * 只读检查一个已解析 Server 是否需要 `envFile` 决策，供项目发现导入在真正写入前打开统一窗口。
+     * 实际导入仍会重新解析和校验源文件，本结果只承载当前交互，不可作为跳过 TOCTOU 校验的凭据。
+     */
+    fun inspectMcpEnvFile(
+        server: McpServerDefinition,
+        configurationPath: Path?,
+    ): McpEnvFileImportPlan? = mcpEnvFileConverter.inspect(server, configurationPath)
+
+    /**
+     * 重新验证并读取用户级 MCP 的 `envFile` 交互计划，不修改用户配置、注册表或中央库。
+     */
+    fun prepareUserMcpEnvFileImport(
+        source: UserConfigurationArtifact,
+        userHome: Path,
+    ): McpEnvFileImportPlan? {
+        val (normalizedSource, sourceTool) = validateUserMcpSourceIdentity(source, userHome)
+        val currentServer = mcpConfigurationParser.parse(sourceTool, normalizedSource).document.servers
+            .firstOrNull { it.name == source.name }
+            ?: error("用户级 MCP Server ${source.name} 已不存在，请重新扫描后再导入。")
+        return mcpEnvFileConverter.inspect(currentServer, normalizedSource)
     }
 
     /**
@@ -421,11 +499,18 @@ class CentralArtifactService(
         server: McpServerDefinition,
         artifactId: String? = null,
         sourcePath: Path? = null,
-    ): ArtifactImportResult = saveManagedMcpInternal(server, artifactId, null, sourcePath)
+        envFileChoices: Map<String, McpEnvFileValueChoice> = emptyMap(),
+    ): ArtifactImportResult = saveManagedMcpInternal(server, artifactId, null, sourcePath, envFileChoices)
 
     /** 文件候选确认导入的便捷入口；候选只携带已解析的脱敏统一模型。 */
-    fun importMcpFileCandidate(candidate: McpFileImportCandidate): ArtifactImportResult =
-        saveManagedMcp(candidate.server, sourcePath = candidate.sourcePath)
+    fun importMcpFileCandidate(
+        candidate: McpFileImportCandidate,
+        envFileChoices: Map<String, McpEnvFileValueChoice> = emptyMap(),
+    ): ArtifactImportResult = saveManagedMcp(
+        candidate.server,
+        sourcePath = candidate.sourcePath,
+        envFileChoices = envFileChoices,
+    )
 
     /**
      * 返回新版 Rule 制品库的一行一制品聚合视图。
@@ -1512,6 +1597,7 @@ class CentralArtifactService(
     fun importUserMcp(
         source: UserConfigurationArtifact,
         userHome: Path,
+        envFileChoices: Map<String, McpEnvFileValueChoice> = emptyMap(),
     ): ArtifactImportResult {
         val (normalizedSource, sourceTool) = validateUserMcpSourceIdentity(source, userHome)
         val parsed = mcpConfigurationParser.parse(sourceTool, normalizedSource)
@@ -1527,6 +1613,7 @@ class CentralArtifactService(
             artifactId = null,
             sourceProjectId = null,
             sourcePath = normalizedSource,
+            envFileChoices = envFileChoices,
         )
     }
 
@@ -1571,7 +1658,8 @@ class CentralArtifactService(
      * 用户级扫描不保存共享文件 Hash，故本方法不能信任打开二级框时的内容快照：每次点击都重新验证
      * 当前用户目录边界、工具标准入口和普通非链接文件，再解析实时 Server，并交叉检查扫描时保存的
      * transport 摘要。中央制品按规范化名称实时解析，但 Server 键仍保留精确名称差异供对比展示。
-     * Literal 按产品语义参与比较；SecretRef 只返回来源键，不读取环境变量或本机密文。
+     * Cursor envFile 按中央已保存的显式选择做一次只读实时投影，与项目级导入后的等价判断保持一致；
+     * Literal 按产品语义参与比较，SecretRef 只返回来源键，不读取系统环境变量或本机密文。
      *
      * @param source 用户级发现二级框中被点击的具体 Server 物理来源。
      * @param userHome 生成当前用户环境快照的用户主目录，用于限制读取边界。
@@ -1597,12 +1685,21 @@ class CentralArtifactService(
         } ?: error("中央制品库中没有同名 MCP：${source.name}")
         val centralServer = central.server
             ?: error("中央 MCP ${central.artifact.name} 当前没有 ACTIVE Revision，无法对比。")
+        val comparableUserServer = if (sourceTool == ToolType.CURSOR) {
+            mcpEnvFileConverter.projectForImportComparison(
+                source = userServer,
+                configurationPath = normalizedSource,
+                central = centralServer,
+            ) ?: userServer
+        } else {
+            userServer
+        }
 
         return buildMcpCentralComparison(
             source = McpConfigurationDocument(
                 tool = sourceTool,
                 sourcePath = normalizedSource,
-                servers = listOf(userServer),
+                servers = listOf(comparableUserServer),
                 unknownTopLevelFields = emptyMap(),
             ),
             central = McpConfigurationDocument(
@@ -1931,11 +2028,16 @@ class CentralArtifactService(
         require(normalizeName(projectServer.name) == central.artifact.normalizedName) {
             "项目 MCP ${projectServer.name} 与中央制品 ${central.artifact.name} 身份不一致，请刷新制品库。"
         }
+        val comparableProjectServer = mcpEnvFileConverter.projectForImportComparison(
+            source = projectServer,
+            configurationPath = cached.path,
+            central = centralServer,
+        ) ?: projectServer
         return buildMcpCentralComparison(
             source = McpConfigurationDocument(
                 tool = cached.tool,
                 sourcePath = cached.path,
-                servers = listOf(projectServer),
+                servers = listOf(comparableProjectServer),
                 unknownTopLevelFields = emptyMap(),
             ),
             central = McpConfigurationDocument(
@@ -2021,6 +2123,9 @@ class CentralArtifactService(
      * 与用户发现入口按名称找中央不同，本方法接受中央稳定 ID，并再次约束用户 Server 名称与中央
      * 规范化身份一致，防止主表旧行与其它同名/已替换记录拼接。用户来源仍完整执行用户根、标准入口、
      * 普通文件、工具和 transport 实时校验。中央在左、用户级在右，便于从中央主表理解投放差异。
+     * Cursor 用户配置若仍使用 `envFile`，则按该中央 Revision 已保存的显式选择做实时只读投影；
+     * 这与“用户发现 -> 中央”的反向对比使用同一规则，避免同一对内容因查看方向不同而产生相反结论。
+     * 投影证据不足时继续比较原始 Server，不会把未知或已经漂移的 dotenv 内容猜成一致。
      *
      * @param centralArtifactId 被右击中央 MCP 的稳定 ID。
      * @param userSource 用户环境快照中按工具选中的同名 Server 来源。
@@ -2051,8 +2156,19 @@ class CentralArtifactService(
             "用户级 MCP Server ${userSource.name} 的连接方式已变化，请重新扫描后再对比。"
         }
 
+        // Cursor 导入后仍保留物理 envFile；中央则保存用户作出的 Literal、SecretRef 或忽略选择。
+        // 因此必须先恢复“导入时看到的语义”再比较，否则仅仅交换 Diff 左右方向就会误报差异。
+        val comparableUserServer = if (userTool == ToolType.CURSOR) {
+            mcpEnvFileConverter.projectForImportComparison(
+                source = userServer,
+                configurationPath = normalizedUserSource,
+                central = centralServer,
+            ) ?: userServer
+        } else {
+            userServer
+        }
         val normalizedCentral = mcpSemanticFingerprint.normalizeForComparison(centralServer)
-        val normalizedUser = mcpSemanticFingerprint.normalizeForComparison(userServer)
+        val normalizedUser = mcpSemanticFingerprint.normalizeForComparison(comparableUserServer)
         val centralDocument = McpConfigurationDocument(
             tool = userTool,
             sourcePath = requireNotNull(central.activeRevision).storagePath.resolve("mcp.json"),
@@ -2109,6 +2225,7 @@ class CentralArtifactService(
      */
     fun importLocalMcpServer(
         occurrence: McpServerOccurrence,
+        envFileChoices: Map<String, McpEnvFileValueChoice> = emptyMap(),
     ): ArtifactImportResult {
         val cached = resolveCurrentArtifactOccurrence(
             projectId = occurrence.projectId,
@@ -2125,6 +2242,7 @@ class CentralArtifactService(
             artifactId = null,
             sourceProjectId = cached.projectId,
             sourcePath = cached.path,
+            envFileChoices = envFileChoices,
         )
     }
 
@@ -2140,9 +2258,17 @@ class CentralArtifactService(
         artifactId: String?,
         sourceProjectId: String?,
         sourcePath: Path?,
+        envFileChoices: Map<String, McpEnvFileValueChoice> = emptyMap(),
     ): ArtifactImportResult {
         val name = server.name.trim().also { require(it.isNotEmpty()) { "MCP Server 名称不能为空" } }
-        val validatedServer = server.copy(name = name)
+        val namedServer = server.copy(name = name)
+        val envFilePlan = mcpEnvFileConverter.inspect(namedServer, sourcePath)
+        val conversion = if (envFilePlan == null) {
+            com.ttxp.aisync.infrastructure.McpEnvFileConversionResult(namedServer, emptyList())
+        } else {
+            mcpEnvFileConverter.apply(envFilePlan, envFileChoices)
+        }
+        val validatedServer = conversion.server
         when (validatedServer.transport) {
             com.ttxp.aisync.domain.McpTransport.STDIO -> {
                 require(!validatedServer.command.isNullOrBlank()) { "STDIO MCP 必须填写启动命令" }
@@ -2157,6 +2283,7 @@ class CentralArtifactService(
             com.ttxp.aisync.domain.McpTransport.UNKNOWN ->
                 throw IllegalArgumentException("手工保存不支持 UNKNOWN 传输类型")
         }
+        return withUserEnvironmentValues(conversion.userEnvironmentValues) {
         val mcpArtifacts = listLocalArtifacts().filter { it.type == ArtifactType.MCP }
         val normalizedName = normalizeName(name)
         val existing = artifactId?.let { requestedId ->
@@ -2184,7 +2311,7 @@ class CentralArtifactService(
              * 已验证快照 + 跨工具语义指纹”同时一致时提前返回，确保同一 MCP 从 Codex/Cursor 重复导入
              * 不执行任何文件写入；数据库或快照状态不完整时不猜测，继续走仓储的事务校验。
              */
-            return ArtifactImportResult(
+            return@withUserEnvironmentValues ArtifactImportResult(
                 artifact = existing,
                 revision = unchangedRevision,
                 change = com.ttxp.aisync.domain.ArtifactImportChange.NO_CHANGE,
@@ -2199,7 +2326,7 @@ class CentralArtifactService(
             fileName = "mcp.json",
             content = canonical.bytes,
         )
-        return try {
+        try {
             repository.importAndActivate(
                 CentralArtifactImportCommand(
                     artifactId = existing?.id,
@@ -2216,6 +2343,59 @@ class CentralArtifactService(
             )
         } catch (error: Exception) {
             if (snapshot.created) storage.removeSnapshot(snapshot.path)
+            throw error
+        }
+        }
+    }
+
+    /**
+     * 先写入用户明确选择的 Windows 用户变量并广播变化，再执行中央 Revision 写入。
+     *
+     * 中央写入或首次广播失败时按原值逆序补偿，并在恢复后再次广播。值只在局部内存与注册表 API
+     * 之间传递，不进入命令行、日志或普通异常；补偿也只触及本次确认涉及的变量。任何恢复写入或
+     * 恢复广播失败都必须转成明确的人工核对错误，不能吞掉异常后误称现场已经恢复。
+     */
+    private inline fun <T> withUserEnvironmentValues(
+        values: List<McpUserEnvironmentValue>,
+        block: () -> T,
+    ): T {
+        if (values.isEmpty()) return block()
+        val previous = linkedMapOf<String, String?>()
+        try {
+            values.forEach { entry ->
+                previous.putIfAbsent(entry.name, userEnvironmentVariableStore.read(entry.name))
+                userEnvironmentVariableStore.write(entry.name, entry.revealValue())
+            }
+            // 注册表修改本身不会刷新 Explorer 等既有进程的环境块；中央写入前先证明广播已经成功。
+            userEnvironmentVariableStore.publishChanges()
+            return block()
+        } catch (error: Exception) {
+            if (previous.isEmpty()) throw error
+            val compensationFailures = mutableListOf<Throwable>()
+            previous.entries.toList().asReversed().forEach { (name, oldValue) ->
+                try {
+                    if (oldValue == null) userEnvironmentVariableStore.remove(name)
+                    else userEnvironmentVariableStore.write(name, oldValue)
+                } catch (recoveryError: Exception) {
+                    compensationFailures += recoveryError
+                }
+            }
+            try {
+                // 即使部分键恢复失败也要广播当前注册表事实，随后再要求用户按变量名人工核对。
+                userEnvironmentVariableStore.publishChanges()
+            } catch (recoveryError: Exception) {
+                compensationFailures += recoveryError
+            }
+            if (compensationFailures.isNotEmpty()) {
+                val affectedNames = previous.keys.joinToString(", ")
+                val recoveryRequired = IllegalStateException(
+                    "中央 MCP 保存失败，且 Windows 用户环境变量补偿未能完全确认；" +
+                        "请人工核对这些变量：$affectedNames。错误信息不包含变量值。",
+                    error,
+                )
+                compensationFailures.forEach(recoveryRequired::addSuppressed)
+                throw recoveryRequired
+            }
             throw error
         }
     }
@@ -2828,6 +3008,26 @@ class CentralArtifactService(
                 ),
             )
         }
+    }
+}
+
+/**
+ * 一个已登记项目中相对扫描缓存发生变化的 MCP 配置摘要。
+ *
+ * @property projectId 项目稳定 ID，确认刷新时必须使用该值调用项目应用服务。
+ * @property projectName 仅用于确认框展示，不参与重新定位或授权。
+ * @property changedPaths Hash 已变化、已删除或当前无法读取的已知 MCP 配置绝对规范化路径；至少一项。
+ * 模型只携带路径和项目身份，不包含配置正文、Literal 或密钥值。
+ */
+data class McpProjectScanCacheChange(
+    val projectId: String,
+    val projectName: String,
+    val changedPaths: List<Path>,
+) {
+    init {
+        require(projectId.isNotBlank()) { "MCP 缓存变化的项目 ID 不能为空" }
+        require(projectName.isNotBlank()) { "MCP 缓存变化的项目名称不能为空" }
+        require(changedPaths.isNotEmpty()) { "MCP 缓存变化必须至少包含一个配置路径" }
     }
 }
 

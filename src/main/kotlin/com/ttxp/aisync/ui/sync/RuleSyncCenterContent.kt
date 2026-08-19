@@ -902,14 +902,18 @@ private fun RuleOperationPreview(
                     HashText(it, visibleCharacters = 9, fontSize = 9.sp)
                 }
             }
-            operation.contentDiff?.let { diff ->
+            val diffSummaries = buildList {
+                operation.contentDiff?.let { add("正文：${ruleContentDiffSummary(it)}") }
+                operation.auxiliaryContainerDiff?.let { add("AGENTS.md：${ruleContentDiffSummary(it)}") }
+            }
+            if (diffSummaries.isNotEmpty()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        ruleContentDiffSummary(diff),
+                        diffSummaries.joinToString("  |  "),
                         modifier = Modifier.weight(1f),
                         fontSize = 8.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

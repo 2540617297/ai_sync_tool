@@ -560,7 +560,7 @@ internal fun MixedSyncPlanDialog(
                                                 updateItemSelection(operation.selectionKey(ArtifactType.RULE), checked)
                                             },
                                             onRemove = { removeItem(operation.selectionKey(ArtifactType.RULE)) },
-                                            onViewDiff = operation.contentDiff?.let {
+                                            onViewDiff = (operation.contentDiff ?: operation.auxiliaryContainerDiff)?.let {
                                                 { ruleDiffOperation = operation }
                                             },
                                         )
@@ -873,7 +873,7 @@ private fun McpSyncPlanOperation.toUnifiedPresentation(
     userLevelExists = userLevelExists,
 )
 
-/** 把项目级 Rule 操作投影为统一卡片；正文 Diff 仍由现有专用窗口展示。 */
+/** 把项目级 Rule 操作投影为统一卡片；正文与 AGENTS 辅助入口 Diff 仍由专用窗口分面展示。 */
 private fun RuleSyncPlanOperation.toUnifiedPresentation(
     scopeLabel: String,
     userLevelExists: Boolean,
@@ -889,7 +889,14 @@ private fun RuleSyncPlanOperation.toUnifiedPresentation(
     targetHash = targetHash,
     baselineHash = baselineTargetHash,
     warnings = warnings,
-    differenceLines = contentDiff?.let { listOf("规则正文存在差异，可打开 Diff 查看逐行内容。") }.orEmpty(),
+    differenceLines = buildList {
+        contentDiff?.takeIf { it.changeType != com.ttxp.aisync.domain.RuleContentChangeType.NO_CHANGE }?.let {
+            add("规则正文存在差异，可打开 Diff 查看逐行内容。")
+        }
+        auxiliaryContainerDiff
+            ?.takeIf { it.changeType != com.ttxp.aisync.domain.RuleContentChangeType.NO_CHANGE }
+            ?.let { add("AGENTS.md 引用存在差异，可打开 Diff 查看逐行内容。") }
+    },
     userLevelExists = userLevelExists,
 )
 

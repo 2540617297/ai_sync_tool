@@ -18,8 +18,10 @@ import com.ttxp.aisync.infrastructure.FileDiffService
 import com.ttxp.aisync.infrastructure.McpCanonicalCodec
 import com.ttxp.aisync.infrastructure.McpConfigurationParser
 import com.ttxp.aisync.infrastructure.McpConfigurationWriteRequest
+import com.ttxp.aisync.infrastructure.McpEnvFileConverter
 import com.ttxp.aisync.infrastructure.McpSafeConfigurationWriter
 import com.ttxp.aisync.infrastructure.McpSemanticFingerprint
+import com.ttxp.aisync.infrastructure.McpTargetCompatibilityPolicy
 import com.ttxp.aisync.infrastructure.NioAtomicPathMover
 import com.ttxp.aisync.infrastructure.SafeDirectoryOperations
 import java.nio.file.Files
@@ -59,6 +61,7 @@ class CentralUserConfigurationSyncService(
     private val mcpParser: McpConfigurationParser = McpConfigurationParser(),
     private val mcpCodec: McpCanonicalCodec = McpCanonicalCodec(),
     private val mcpSemanticFingerprint: McpSemanticFingerprint = McpSemanticFingerprint(mcpCodec),
+    private val mcpEnvFileConverter: McpEnvFileConverter = McpEnvFileConverter(),
     private val mcpDifferenceService: McpDifferenceService = McpDifferenceService(),
     private val mcpWriter: McpSafeConfigurationWriter = McpSafeConfigurationWriter(),
 ) {
@@ -94,7 +97,7 @@ class CentralUserConfigurationSyncService(
         }
         val states = managed.associate { item ->
             item.artifact.id to ToolType.entries.associateWith { tool ->
-                compareManagedMcpWithUserTarget(item, targets.getValue(tool))
+                compareManagedMcpWithUserTarget(item, tool, targets.getValue(tool))
             }
         }
         return CentralUserMcpSyncSnapshot(states, warnings)
@@ -116,7 +119,7 @@ class CentralUserConfigurationSyncService(
             "${tool.displayName} 用户级 MCP 目标不是普通文件：$target"
         }
         val servers = mcpParser.parse(tool, target).document.servers.associateBy { server -> server.name }
-        return UserMcpTargetSnapshot.Available(servers)
+        return UserMcpTargetSnapshot.Available(sourcePath = target, serversByName = servers)
     }
 
     /**
@@ -128,6 +131,7 @@ class CentralUserConfigurationSyncService(
      */
     private fun compareManagedMcpWithUserTarget(
         item: ManagedMcpLibraryItem,
+        targetTool: ToolType,
         target: UserMcpTargetSnapshot,
     ): CentralUserMcpSyncState {
         val server = item.server ?: return CentralUserMcpSyncState.INACTIVE
@@ -135,6 +139,11 @@ class CentralUserConfigurationSyncService(
         val centralHash = runCatching { mcpCodec.encode(server).contentHash }.getOrNull()
             ?: return CentralUserMcpSyncState.UNAVAILABLE
         if (centralHash != activeHash) return CentralUserMcpSyncState.UNAVAILABLE
+        // “内容相同”必须建立在目标工具能够解释该内容的前提上。否则旧版本曾写入的未知字段可能
+        // 让 canonical/语义指纹相同，却被错误展示为已同步；envFile 对 Codex/Claude 即属此类。
+        if (McpTargetCompatibilityPolicy.issues(targetTool, server).isNotEmpty()) {
+            return CentralUserMcpSyncState.UNSUPPORTED
+        }
 
         return when (target) {
             UserMcpTargetSnapshot.Missing -> CentralUserMcpSyncState.NOT_SYNCED
@@ -142,7 +151,13 @@ class CentralUserConfigurationSyncService(
             is UserMcpTargetSnapshot.Available -> {
                 val current = target.serversByName[server.name]
                     ?: return CentralUserMcpSyncState.NOT_SYNCED
-                val targetHash = runCatching { mcpSemanticFingerprint.calculate(current) }.getOrNull()
+                val comparableCurrent = projectCursorEnvFileForComparison(
+                    targetTool = targetTool,
+                    sourcePath = target.sourcePath,
+                    currentServer = current,
+                    centralServer = server,
+                )
+                val targetHash = runCatching { mcpSemanticFingerprint.calculate(comparableCurrent) }.getOrNull()
                     ?: return CentralUserMcpSyncState.UNAVAILABLE
                 val centralSemanticHash = runCatching { mcpSemanticFingerprint.calculate(server) }.getOrNull()
                     ?: return CentralUserMcpSyncState.UNAVAILABLE
@@ -356,9 +371,14 @@ class CentralUserConfigurationSyncService(
             null
         }
         val targetServerHash = currentServer?.let { current -> mcpCodec.encode(current).contentHash }
+        val comparableCurrentServer = currentServer?.let { current ->
+            projectCursorEnvFileForComparison(targetTool, target, current, server)
+        }
+        val compatibilityIssues = McpTargetCompatibilityPolicy.issues(targetTool, server)
         val state = when {
+            compatibilityIssues.isNotEmpty() -> SyncState.CONFLICT
             currentServer == null -> SyncState.MISSING
-            mcpSemanticFingerprint.equivalent(server, currentServer) -> SyncState.IN_SYNC
+            mcpSemanticFingerprint.equivalent(server, requireNotNull(comparableCurrentServer)) -> SyncState.IN_SYNC
             else -> SyncState.UNMANAGED
         }
         val centralDocument = McpConfigurationDocument(
@@ -367,7 +387,7 @@ class CentralUserConfigurationSyncService(
             servers = listOf(server),
             unknownTopLevelFields = emptyMap(),
         )
-        val targetDocument = centralDocument.copy(servers = currentServer?.let(::listOf).orEmpty())
+        val targetDocument = centralDocument.copy(servers = comparableCurrentServer?.let(::listOf).orEmpty())
         val differences = if (state == SyncState.IN_SYNC) {
             emptyList()
         } else {
@@ -391,8 +411,10 @@ class CentralUserConfigurationSyncService(
             explanation = when (state) {
                 SyncState.MISSING -> "用户级配置中没有该 MCP Server，将局部新增。"
                 SyncState.IN_SYNC -> "用户级 MCP Server 与中央 ACTIVE 内容一致。"
+                SyncState.CONFLICT -> compatibilityIssues.joinToString("；")
                 else -> "用户级配置存在不同内容的同名 MCP Server；执行本次计划将默认接管并局部更新。"
             },
+            executionSupported = compatibilityIssues.isEmpty(),
             activeVersionId = activeVersionId,
             mcpDifferences = differences,
         )
@@ -502,6 +524,28 @@ class CentralUserConfigurationSyncService(
         ToolType.CURSOR -> normalizedUserHome.resolve(".cursor/mcp.json")
         ToolType.CLAUDE -> normalizedUserHome.resolve(".claude.json")
     }.toAbsolutePath().normalize()
+
+    /**
+     * 把 Cursor 用户级 `envFile` 按中央已保存的显式选择投影为只读可比较模型。
+     *
+     * 该投影与项目发现使用同一个 [McpEnvFileConverter] 协议：当前 dotenv Literal 必须逐字匹配，
+     * SecretRef 必须引用同名变量，忽略项必须由中央保留相同 envFile。读取失败或证据不足时返回原始
+     * Server，使状态继续显示“有差异”，绝不因一次导入永久记忆等价关系。Codex/Claude 即使残留
+     * envFile 也不能使用该兼容路径，因为目标宿主本身无法解释此字段。
+     */
+    private fun projectCursorEnvFileForComparison(
+        targetTool: ToolType,
+        sourcePath: Path,
+        currentServer: com.ttxp.aisync.domain.McpServerDefinition,
+        centralServer: com.ttxp.aisync.domain.McpServerDefinition,
+    ): com.ttxp.aisync.domain.McpServerDefinition {
+        if (targetTool != ToolType.CURSOR) return currentServer
+        return mcpEnvFileConverter.projectForImportComparison(
+            source = currentServer,
+            configurationPath = sourcePath,
+            central = centralServer,
+        ) ?: currentServer
+    }
 }
 
 /**
@@ -516,6 +560,9 @@ enum class CentralUserMcpSyncState(val displayName: String) {
 
     /** 用户配置存在精确同名 Server，但跨工具语义不同。 */
     DIFFERENT("有差异"),
+
+    /** 中央 Server 含目标工具无法无损表达的字段，不能把 Hash 相同冒充为已同步。 */
+    UNSUPPORTED("需转换"),
 
     /** 用户配置文件或精确同名 Server 不存在。 */
     NOT_SYNCED("未同步"),
@@ -549,6 +596,8 @@ private sealed interface UserMcpTargetSnapshot {
 
     /** 已解析的 Server 仅按精确名称索引，不携带原始共享文件正文。 */
     data class Available(
+        /** 已验证的标准配置绝对路径，仅用于安全解析相对 envFile。 */
+        val sourcePath: Path,
         val serversByName: Map<String, com.ttxp.aisync.domain.McpServerDefinition>,
     ) : UserMcpTargetSnapshot
 }

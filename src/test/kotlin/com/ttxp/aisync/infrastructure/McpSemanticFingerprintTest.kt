@@ -83,6 +83,13 @@ class McpSemanticFingerprintTest {
             ),
             "与已解析 STDIO 冲突的 type 不能作为冗余宿主字段忽略",
         )
+        assertFalse(
+            fingerprint.equivalent(
+                source,
+                source.copy(unknownFields = mapOf("envFile" to McpRawValue.StringValue(".env"))),
+            ),
+            "Cursor envFile 会改变 Server 的运行环境，不能在三端一致性判断中被归一化掉",
+        )
     }
 
     /** 构造不含 Secret 的 STDIO 基线，参数顺序和普通值均应逐字参与语义比较。 */

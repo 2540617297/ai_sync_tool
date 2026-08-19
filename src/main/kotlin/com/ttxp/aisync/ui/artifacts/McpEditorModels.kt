@@ -10,6 +10,7 @@ import com.ttxp.aisync.domain.McpServerDefinition
 import com.ttxp.aisync.domain.McpTransport
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.infrastructure.McpSecretPolicy
+import com.ttxp.aisync.infrastructure.McpTargetCompatibilityPolicy
 import java.util.Locale
 
 /**
@@ -93,13 +94,27 @@ internal data class McpEditorConfigRow(
  *
  * @property tool 预览对应的目标工具。
  * @property fileName 该工具项目级配置的标准文件名或相对路径，用于让用户理解实际落点。
- * @property content 只读生成文本；环境变量引用仅包含目标工具占位符或来源键，不包含实际值。
+ * @property content 可直接投影时的只读生成文本；需转换时为空，禁止展示 writer 不会接受的伪配置。
+ * @property compatibilityIssues 目标工具无法无损表达当前草稿的原因；空集合表示可以生成并写入。
  */
 internal data class McpEditorTargetPreview(
     val tool: ToolType,
     val fileName: String,
     val content: String,
+    val compatibilityIssues: List<String>,
 )
+
+/**
+ * 读取 Cursor 专属的 `envFile` 文本。
+ *
+ * 该函数只读取中央统一模型中的路径字符串，绝不打开 dotenv 文件。字段不存在时返回空字符串；如果
+ * 导入内容不是字符串则拒绝进入可编辑表单，避免用户修改其它字段时顺带把无法展示的原值静默删除。
+ */
+internal fun mcpEditorCursorEnvFile(server: McpServerDefinition): String {
+    val rawValue = server.unknownFields[CURSOR_ENV_FILE_KEY] ?: return ""
+    require(rawValue is McpRawValue.StringValue) { "Cursor envFile 必须是字符串路径" }
+    return rawValue.value
+}
 
 /**
  * 从统一 Server 中提取编辑器的主要认证方式。
@@ -163,6 +178,7 @@ internal fun mcpEditorRows(server: McpServerDefinition): List<McpEditorConfigRow
  * @param url HTTP/SSE 服务地址；远程传输时必填，STDIO 时清空。
  * @param arguments STDIO 参数文本，每个非空行作为一个参数；远程传输时清空。
  * @param workingDirectory STDIO 工作目录，可为空；远程传输时清空，避免保留无效跨传输字段。
+ * @param cursorEnvironmentFile Cursor 专属 dotenv 路径；空值表示移除，应用只保存路径且绝不读取文件。
  * @param authentication 远程认证配置；STDIO 保存时忽略并清空，避免跨传输保留无效认证。
  * @param rows 结构化配置行；键和值不能为空，同一作用域内不允许重复键。
  * @return 可提交给中央制品服务的新 Server 定义。
@@ -176,6 +192,7 @@ internal fun buildEditedMcpServer(
     url: String,
     arguments: String,
     workingDirectory: String,
+    cursorEnvironmentFile: String = mcpEditorCursorEnvFile(original),
     authentication: McpEditorAuthentication = McpEditorAuthentication.NONE,
     rows: List<McpEditorConfigRow>,
 ): McpServerDefinition {
@@ -184,6 +201,8 @@ internal fun buildEditedMcpServer(
 
     val normalizedCommand = command.trim()
     val normalizedUrl = url.trim()
+    val normalizedCursorEnvironmentFile = cursorEnvironmentFile.trim()
+    require(normalizedCursorEnvironmentFile.none(Char::isISOControl)) { "Cursor envFile 路径不能包含控制字符" }
     if (transport == McpTransport.STDIO) {
         require(normalizedCommand.isNotEmpty()) { "STDIO Server 的启动命令不能为空" }
     } else {
@@ -262,6 +281,15 @@ internal fun buildEditedMcpServer(
         headers = headers,
         environmentHeaders = emptyMap(),
         bearerToken = bearerToken,
+        // envFile 是 Cursor 宿主扩展而不是跨工具统一环境变量。编辑器允许修改或清除路径，但不会
+        // 打开文件、枚举变量名或读取其中的值；切换到远程传输时清除无意义的 stdio 专属字段。
+        unknownFields = (original.unknownFields - CURSOR_ENV_FILE_KEY) + if (
+            transport == McpTransport.STDIO && normalizedCursorEnvironmentFile.isNotEmpty()
+        ) {
+            mapOf(CURSOR_ENV_FILE_KEY to McpRawValue.StringValue(normalizedCursorEnvironmentFile))
+        } else {
+            emptyMap()
+        },
     )
 }
 
@@ -300,22 +328,27 @@ internal fun hasMcpEditorSaveChanges(
  * @return 三种目标工具的只读文本预览，按 Codex、Cursor、Claude 固定排序。
  */
 internal fun mcpEditorTargetPreviews(server: McpServerDefinition): List<McpEditorTargetPreview> = listOf(
+    ToolType.CODEX to ".codex/config.toml",
+    ToolType.CURSOR to ".cursor/mcp.json",
+    ToolType.CLAUDE to ".mcp.json",
+).map { (tool, fileName) ->
+    val issues = McpTargetCompatibilityPolicy.issues(tool, server)
     McpEditorTargetPreview(
-        tool = ToolType.CODEX,
-        fileName = ".codex/config.toml",
-        content = renderMcpEditorCodexPreview(server),
-    ),
-    McpEditorTargetPreview(
-        tool = ToolType.CURSOR,
-        fileName = ".cursor/mcp.json",
-        content = renderMcpEditorJsonPreview(server, ToolType.CURSOR),
-    ),
-    McpEditorTargetPreview(
-        tool = ToolType.CLAUDE,
-        fileName = ".mcp.json",
-        content = renderMcpEditorJsonPreview(server, ToolType.CLAUDE),
-    ),
-)
+        tool = tool,
+        fileName = fileName,
+        // 预览与 writer 共用兼容性策略。需转换时不调用 renderer，避免展示目标工具不认识的字段，
+        // 也避免 renderer 的输出被误认为可以绕过同步安全门手工粘贴。
+        content = if (issues.isEmpty()) {
+            when (tool) {
+                ToolType.CODEX -> renderMcpEditorCodexPreview(server)
+                ToolType.CURSOR, ToolType.CLAUDE -> renderMcpEditorJsonPreview(server, tool)
+            }
+        } else {
+            ""
+        },
+        compatibilityIssues = issues,
+    )
+}
 
 /**
  * 生成 Codex TOML 预览。
@@ -507,6 +540,9 @@ private fun McpConfigValue.toEditorRow(
  * 首字符仅允许字母或下划线，后续允许数字，避免执行期才因无法注入而失败。
  */
 private val SECRET_SOURCE_KEY_PATTERN = Regex("^[A-Za-z_][A-Za-z0-9_]*$")
+
+/** Cursor MCP 单 Server dotenv 路径键；只编辑路径，不读取文件内容。 */
+private const val CURSOR_ENV_FILE_KEY = "envFile"
 
 /** MCP 预览专用 ObjectMapper；只在内存中序列化脱敏配置，不解析项目文件。 */
 private val MCP_PREVIEW_OBJECT_MAPPER = ObjectMapper()

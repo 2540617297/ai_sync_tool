@@ -1245,10 +1245,12 @@ internal fun SyncCenterV2Screen(
                         discardDragAssignments(
                             assignmentsToDiscard = dragAssignments,
                             successMessage = if (userDraftExisted) {
-                                "已清空项目与用户级编排；本次新建的临时订阅已全部撤销。"
+                                "已清空同步目标中的项目及项目/用户级编排；本次新建的临时订阅已全部撤销。"
                             } else {
-                                "已清空编排；本次新建的临时订阅已全部撤销。"
+                                "已清空目标项目与编排；本次新建的临时订阅已全部撤销。"
                             },
+                            // 必须等临时订阅全部撤销成功后再移除项目目标；失败时保留选择供用户核对和重试。
+                            afterSuccess = { selectedDragProjectIds = emptySet() },
                         )
                     },
                     onRefresh = {

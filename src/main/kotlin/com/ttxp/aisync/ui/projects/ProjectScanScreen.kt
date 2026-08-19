@@ -271,6 +271,8 @@ fun ProjectScanScreen(
     var selectedMigrationTarget by remember { mutableStateOf<Path?>(null) }
     // 迁移弹窗内部的错误提示（例如未选择目标就点击确认）。
     var migrationErrorMessage by remember { mutableStateOf<String?>(null) }
+    // 非 null 时表示手动登记的独立前置确认弹窗已打开；确认前不得查询归集关系或开始登记。
+    var pendingManualRegistrationPath by remember { mutableStateOf<Path?>(null) }
     // 非 null 时表示“检测到已有工作区，请选择归集方式”弹窗处于打开状态。
     var pendingRegistration by remember { mutableStateOf<PendingRegistration?>(null) }
     // 归集弹窗中用户当前选中的已有工作区。
@@ -655,7 +657,8 @@ fun ProjectScanScreen(
                 onChooseDirectory = ::chooseRegistrationDirectory,
                 onRegisterManually = {
                     registrationPathFromInput()?.let { path ->
-                        prepareRegistration(RegistrationMode.REGISTER_MANUALLY, path)
+                        // 点击只创建前置确认请求；确认前不查询已有工作区，也不扫描或写入登记数据。
+                        pendingManualRegistrationPath = path
                     }
                 },
                 onDiscoverWorkspace = {
@@ -1085,8 +1088,51 @@ fun ProjectScanScreen(
     }
 
     /*
+     * 手动登记的独立前置二次确认。用户确认后才进入原有 prepareRegistration 流程，因此后续
+     * “检测已有工作区、选择归集方式、提交登记”的判断与行为保持不变；取消不会产生任何 IO。
+     */
+    pendingManualRegistrationPath?.let { projectPath ->
+        AlertDialog(
+            onDismissRequest = {
+                if (!isBusy) pendingManualRegistrationPath = null
+            },
+            title = { Text("确认手动登记") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("是否将以下输入目录增加为项目登记？")
+                    Text("当前目录：${projectPath.toAbsolutePath().normalize()}")
+                    Text(
+                        "确认后将继续检查工作区归属并执行只读扫描，不会修改该目录中的项目文件。",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !isBusy,
+                    onClick = {
+                        pendingManualRegistrationPath = null
+                        prepareRegistration(RegistrationMode.REGISTER_MANUALLY, projectPath)
+                    },
+                ) {
+                    Text("确认登记")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isBusy,
+                    onClick = { pendingManualRegistrationPath = null },
+                ) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    /*
      * “检测到已有工作区”弹窗的完整用户操作流（工作区归集）：
-     * 1. 用户在工具栏输入路径后点击“发现并扫描”或“手动登记”，触发 prepareRegistration；
+     * 1. “发现并扫描”直接触发 prepareRegistration；“手动登记”则在独立前置确认通过后触发；
      * 2. prepareRegistration 先调用 workspaceService.findContainingWorkspaces 查询是否存在
      *    严格包含该路径的已有工作区。若不存在，直接以该路径本身作为工作区提交注册（跳过弹窗）；
      *    若存在，则暂停操作并打开本弹窗，把候选工作区列表交给用户明确选择；

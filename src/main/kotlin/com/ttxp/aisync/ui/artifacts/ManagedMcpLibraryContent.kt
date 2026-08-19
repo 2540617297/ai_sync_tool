@@ -71,6 +71,7 @@ import com.ttxp.aisync.application.McpPreviewCliTestResult
 import com.ttxp.aisync.application.McpPreviewCliTestService
 import com.ttxp.aisync.application.McpPreviewCliTestStatus
 import com.ttxp.aisync.application.McpPreviewServerProbeStatus
+import com.ttxp.aisync.application.McpProjectScanCacheChange
 import com.ttxp.aisync.domain.McpRemovalScope
 import com.ttxp.aisync.application.McpScopedRemovalPlan
 import com.ttxp.aisync.application.McpScopedRemovalService
@@ -92,6 +93,8 @@ import com.ttxp.aisync.domain.ManagedMcpLibraryItem
 import com.ttxp.aisync.domain.McpCentralArtifactSummary
 import com.ttxp.aisync.domain.McpConfigValue
 import com.ttxp.aisync.domain.McpFileImportCandidate
+import com.ttxp.aisync.domain.McpEnvFileImportPlan
+import com.ttxp.aisync.domain.McpEnvFileValueChoice
 import com.ttxp.aisync.domain.McpDifference
 import com.ttxp.aisync.domain.McpServerDefinition
 import com.ttxp.aisync.domain.McpServerOccurrence
@@ -265,6 +268,26 @@ private data class PendingMcpProjectRefresh(
 )
 
 /**
+ * 项目发现导入因扫描 Hash 过期而等待确认的单项目刷新请求。
+ *
+ * 只保存用户点击的强类型来源；确认后重新扫描项目并重新定位 Server，禁止直接复用旧 Hash 导入。
+ */
+private data class PendingMcpProjectImportRefresh(val occurrence: McpServerOccurrence)
+
+/** 项目发现导入在 dotenv 决策窗口打开期间保存的只读来源与短生命周期值计划。 */
+private data class PendingMcpEnvFileDiscoveryImport(
+    val occurrence: McpServerOccurrence,
+    val plan: McpEnvFileImportPlan,
+)
+
+/** 编辑器保存携带绝对 envFile 时，在最终保存前保留的 Server 与逐项决策计划。 */
+private data class PendingMcpEnvFileEditorSave(
+    val server: McpServerDefinition,
+    val artifactId: String?,
+    val plan: McpEnvFileImportPlan,
+)
+
+/**
  * 右侧项目页签的一次中央对比结果。
  *
  * 该对象只在当前窗口内存中存活；[differences] 已由应用服务重新校验现场后脱敏生成，不包含
@@ -348,6 +371,12 @@ fun ManagedMcpLibraryContent(
     var initialSnapshotLoaded by remember { mutableStateOf(false) }
     var importCandidates by remember { mutableStateOf<List<McpFileImportCandidate>?>(null) }
     var selectedImportNames by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var fileEnvChoices by remember {
+        mutableStateOf<Map<String, Map<String, McpEnvFileValueChoice>>>(emptyMap())
+    }
+    var pendingFileEnvCandidate by remember { mutableStateOf<McpFileImportCandidate?>(null) }
+    var pendingDiscoveryEnvImport by remember { mutableStateOf<PendingMcpEnvFileDiscoveryImport?>(null) }
+    var pendingEditorEnvSave by remember { mutableStateOf<PendingMcpEnvFileEditorSave?>(null) }
     var editorInitial by remember { mutableStateOf<McpServerDefinition?>(null) }
     var editorArtifactId by remember { mutableStateOf<String?>(null) }
     var targetPreviewSession by remember { mutableStateOf<McpTargetPreviewSession?>(null) }
@@ -356,6 +385,8 @@ fun ManagedMcpLibraryContent(
     // 项目中央对比只保存脱敏字段摘要；关闭窗口即释放，不持久化项目配置值。
     var projectCentralComparison by remember { mutableStateOf<McpCentralComparisonPresentation?>(null) }
     var discoverySourceActionMessage by remember { mutableStateOf<String?>(null) }
+    // 项目发现窗口拥有独立错误状态，避免导入失败穿透到被二级窗口遮挡的制品库父页面。
+    var discoverySourceErrorMessage by remember { mutableStateOf<String?>(null) }
     val previewCliTestService = remember { McpPreviewCliTestService() }
     val testResultHistoryService = remember { McpTestResultHistoryService() }
     var testResultsByArtifact by remember { mutableStateOf<Map<String, List<McpTestResultRecord>>>(emptyMap()) }
@@ -375,6 +406,12 @@ fun ManagedMcpLibraryContent(
     var pendingScopedRemoval by remember { mutableStateOf<McpScopedRemovalPlan?>(null) }
     // 只有服务层用专用异常证明扫描 Hash 过期时才赋值；普通解析或中央错误不能诱导用户无意义重扫。
     var pendingProjectRefresh by remember { mutableStateOf<PendingMcpProjectRefresh?>(null) }
+    // 导入与对比拥有不同续作，分别保存可避免确认刷新后执行错误动作。
+    var pendingProjectImportRefresh by remember { mutableStateOf<PendingMcpProjectImportRefresh?>(null) }
+    // MCP 主列表刷新只识别已知配置的 Hash 变化；用户确认前不替换任何项目扫描缓存。
+    var pendingLibraryProjectRefreshChanges by remember {
+        mutableStateOf<List<McpProjectScanCacheChange>>(emptyList())
+    }
     val scope = rememberCoroutineScope()
 
     /** 重新读取中央列表与项目扫描关系，并尽量保持当前选择。 */
@@ -415,9 +452,9 @@ fun ManagedMcpLibraryContent(
     /**
      * 执行 MCP 制品库的显式只读刷新。
      *
-     * 用户级标准配置和页面自身快照属于两条独立读取链路，所以即使其中一条失败也继续刷新另一条，
-     * 避免一次权限或文件占用问题让中央 MCP 完全无法更新。项目关系只回读最近的 SQLite 扫描缓存，
-     * 不在制品库中隐式触发耗时的项目文件扫描。当前制品选择、查询和筛选均由 [reload] 保留。
+     * 用户级标准配置和页面自身快照属于两条独立读取链路，所以即使其中一条失败也继续刷新另一条。
+     * 项目侧只对扫描缓存已知的 MCP 配置计算实时 Hash；发现变化时弹出确认，用户确认后才完整刷新
+     * 受影响项目，不会在一次 MCP 刷新中隐式扫描全部项目。当前选择、查询和筛选均由 [reload] 保留。
      */
     fun refreshLibrary() {
         if (isBusy) return
@@ -426,19 +463,33 @@ fun ManagedMcpLibraryContent(
             isRefreshing = true
             statusMessage = null
             errorMessage = null
+            pendingLibraryProjectRefreshChanges = emptyList()
             try {
                 val userEnvironmentFailure = runCatching {
                     onRefreshUserEnvironmentRequested()
                 }.exceptionOrNull()
+                val projectChangeInspection = runCatching {
+                    withContext(Dispatchers.IO) { service.inspectMcpProjectScanCacheChanges() }
+                }
                 val libraryFailure = runCatching {
                     reload(selectedId)
                 }.exceptionOrNull()
-                val refreshFailure = mcpLibraryRefreshFailureMessage(
-                    userEnvironmentFailure = userEnvironmentFailure,
-                    libraryFailure = libraryFailure,
-                )
+                val refreshFailure = listOfNotNull(
+                    mcpLibraryRefreshFailureMessage(
+                        userEnvironmentFailure = userEnvironmentFailure,
+                        libraryFailure = libraryFailure,
+                    ),
+                    projectChangeInspection.exceptionOrNull()?.let { error ->
+                        error.message?.takeIf(String::isNotBlank) ?: "识别项目 MCP 配置变化失败"
+                    },
+                ).joinToString("；").ifBlank { null }
                 if (refreshFailure == null) {
-                    statusMessage = "MCP 制品库已刷新；项目关系来自最近一次项目扫描缓存。"
+                    val changes = projectChangeInspection.getOrThrow()
+                    if (changes.isEmpty()) {
+                        statusMessage = "MCP 制品库已刷新，项目 MCP 配置 Hash 未变化。"
+                    } else {
+                        pendingLibraryProjectRefreshChanges = changes
+                    }
                 } else {
                     errorMessage = refreshFailure
                 }
@@ -446,6 +497,47 @@ fun ManagedMcpLibraryContent(
                 isRefreshing = false
                 isBusy = false
             }
+        }
+    }
+
+    /**
+     * 确认刷新主列表检测到 Hash 变化的项目。
+     *
+     * 每个项目通过 [ProjectWorkspaceService.refreshProject] 完整扫描并原子替换缓存；单项目失败不会阻断
+     * 其它已确认项目。完成后通知其它保留页面失效并重载 MCP 关系，仍不修改任何项目配置文件。
+     */
+    fun confirmLibraryProjectRefresh(changes: List<McpProjectScanCacheChange>) {
+        if (isBusy || changes.isEmpty()) return
+        pendingLibraryProjectRefreshChanges = emptyList()
+        scope.launch {
+            isBusy = true
+            isRefreshing = true
+            statusMessage = null
+            errorMessage = null
+            val failures = withContext(Dispatchers.IO) {
+                changes.mapNotNull { change ->
+                    runCatching { projectWorkspaceService.refreshProject(change.projectId) }
+                        .exceptionOrNull()
+                        ?.let { error -> change.projectName to error }
+                }
+            }
+            val refreshedCount = changes.size - failures.size
+            if (refreshedCount > 0) {
+                onProjectScanCacheChanged()
+            }
+            val reloadFailure = runCatching { reload(selectedId) }.exceptionOrNull()
+            if (failures.isEmpty() && reloadFailure == null) {
+                statusMessage = "已确认刷新 $refreshedCount 个项目的 MCP 扫描缓存。"
+            } else {
+                errorMessage = buildList {
+                    if (failures.isNotEmpty()) {
+                        add("${failures.joinToString { (projectName, _) -> projectName }} 刷新失败")
+                    }
+                    if (reloadFailure != null) add("MCP 项目关系列表重载失败")
+                }.joinToString("；")
+            }
+            isRefreshing = false
+            isBusy = false
         }
     }
 
@@ -463,6 +555,7 @@ fun ManagedMcpLibraryContent(
             isBusy = true
             errorMessage = null
             discoverySourceActionMessage = null
+            discoverySourceErrorMessage = null
             runCatching {
                 withContext(Dispatchers.IO) { service.listDiscoveredMcpGroups() }
             }.onSuccess { loaded ->
@@ -480,14 +573,25 @@ fun ManagedMcpLibraryContent(
     fun saveServer(
         server: McpServerDefinition,
         artifactId: String? = editorArtifactId,
+        envFileChoices: Map<String, McpEnvFileValueChoice>? = null,
     ) {
         scope.launch {
             isBusy = true
             errorMessage = null
             try {
+                val inspection = runCatching {
+                    withContext(Dispatchers.IO) { service.inspectMcpEnvFile(server, null) }
+                }.getOrElse { error ->
+                    errorMessage = error.message ?: "读取 Cursor envFile 失败。"
+                    return@launch
+                }
+                if (inspection != null && inspection.variables.isNotEmpty() && envFileChoices == null) {
+                    pendingEditorEnvSave = PendingMcpEnvFileEditorSave(server, artifactId, inspection)
+                    return@launch
+                }
                 runCatching {
                     withContext(Dispatchers.IO) {
-                        service.saveManagedMcp(server, artifactId)
+                        service.saveManagedMcp(server, artifactId, envFileChoices = envFileChoices.orEmpty())
                     }
                 }
                     .onSuccess { result ->
@@ -533,21 +637,108 @@ fun ManagedMcpLibraryContent(
         )
     }
 
-    /** 导入一条项目发现结果；服务层仍会复核缓存和源文件实时 Hash。 */
-    fun importDiscovery(group: DiscoveredMcpGroup) {
+    /**
+     * 导入用户在项目发现窗口中点击的具体 MCP 来源。
+     *
+     * 导入仍先由中央服务复核扫描缓存和实时整文件 Hash。若只因扫描缓存过期而失败，则在项目发现
+     * 窗口内提示并等待用户确认，不自动改写缓存。所有反馈都留在二级窗口，避免被父页面遮挡。
+     *
+     * @param occurrence 用户点击行绑定的项目 MCP 物理来源，不得以分组第一项代替。
+     */
+    fun performDiscoveryImport(
+        occurrence: McpServerOccurrence,
+        envFileChoices: Map<String, McpEnvFileValueChoice> = emptyMap(),
+    ) {
+        if (isBusy) return
         scope.launch {
             isBusy = true
             errorMessage = null
+            discoverySourceActionMessage = null
+            discoverySourceErrorMessage = null
             runCatching {
-                withContext(Dispatchers.IO) {
-                    service.importLocalMcpServer(group.occurrences.first())
+                withContext(Dispatchers.IO) { service.importLocalMcpServer(occurrence, envFileChoices) }
+            }.onSuccess { result ->
+                val reloadFailure = runCatching { reload(result.artifact.id) }.exceptionOrNull()
+                if (reloadFailure == null) {
+                    discoverySourceActionMessage =
+                        resultMessage(result.change, result.artifact.name, result.revision.catalogRevision)
+                } else {
+                    discoverySourceErrorMessage =
+                        "MCP 已导入，但项目发现列表刷新失败；请关闭窗口后重新打开。"
+                }
+            }.onFailure { error ->
+                if (error is ProjectScanCacheStaleException) {
+                    pendingProjectImportRefresh = PendingMcpProjectImportRefresh(occurrence)
+                    discoverySourceErrorMessage = error.message
+                } else {
+                    discoverySourceErrorMessage = error.message ?: "从项目导入 MCP 失败。"
                 }
             }
-                .onSuccess { result ->
-                    reload(result.artifact.id)
-                    statusMessage = resultMessage(result.change, result.artifact.name, result.revision.catalogRevision)
+            isBusy = false
+        }
+    }
+
+    /** 项目发现导入先只读加载 dotenv 计划；存在待选变量时暂停到统一决策窗口。 */
+    fun importDiscovery(occurrence: McpServerOccurrence) {
+        if (isBusy) return
+        scope.launch {
+            isBusy = true
+            discoverySourceErrorMessage = null
+            runCatching {
+                withContext(Dispatchers.IO) { service.inspectMcpEnvFile(occurrence.server, occurrence.sourcePath) }
+            }.onSuccess { plan ->
+                if (plan != null && plan.variables.isNotEmpty()) {
+                    pendingDiscoveryEnvImport = PendingMcpEnvFileDiscoveryImport(occurrence, plan)
+                } else {
+                    performDiscoveryImport(occurrence)
                 }
-                .onFailure { error -> errorMessage = error.message ?: "从项目导入 MCP 失败。" }
+            }.onFailure { error ->
+                discoverySourceErrorMessage = error.message ?: "读取 Cursor envFile 失败。"
+            }
+            isBusy = false
+        }
+    }
+
+    /**
+     * 用户确认后刷新导入来源所属项目并继续原导入。
+     *
+     * 刷新后按四重物理身份重新定位 Server，再由中央服务重新执行全部 Hash 与导入校验。任何失败只写入
+     * 项目发现窗口；项目配置始终只读，副作用仅为项目扫描缓存和成功时的中央 Revision。
+     */
+    fun confirmProjectRefreshAndImport(request: PendingMcpProjectImportRefresh) {
+        if (isBusy) return
+        pendingProjectImportRefresh = null
+        scope.launch {
+            isBusy = true
+            errorMessage = null
+            discoverySourceActionMessage = null
+            discoverySourceErrorMessage = null
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    projectWorkspaceService.refreshProject(request.occurrence.projectId)
+                    val refreshedOccurrence = findRefreshedMcpOccurrence(
+                        previous = request.occurrence,
+                        candidates = service.listMcpServerOccurrences(),
+                    ) ?: error(
+                        "刷新后未找到 ${request.occurrence.projectName} 中的 MCP Server " +
+                            request.occurrence.server.name + "，请检查项目配置。",
+                    )
+                    refreshedOccurrence to service.importLocalMcpServer(refreshedOccurrence)
+                }
+            }.onSuccess { (refreshedOccurrence, result) ->
+                onProjectScanCacheChanged()
+                val reloadFailure = runCatching { reload(result.artifact.id) }.exceptionOrNull()
+                if (reloadFailure == null) {
+                    discoverySourceActionMessage =
+                        "已刷新 ${refreshedOccurrence.projectName}，" +
+                        resultMessage(result.change, result.artifact.name, result.revision.catalogRevision)
+                } else {
+                    discoverySourceErrorMessage =
+                        "MCP 已导入，但项目发现列表刷新失败；请关闭窗口后重新打开。"
+                }
+            }.onFailure { error ->
+                discoverySourceErrorMessage = error.message ?: "刷新项目并继续 MCP 导入失败。"
+            }
             isBusy = false
         }
     }
@@ -558,12 +749,13 @@ fun ManagedMcpLibraryContent(
             isBusy = true
             errorMessage = null
             discoverySourceActionMessage = null
+            discoverySourceErrorMessage = null
             runCatching {
                 withContext(Dispatchers.IO) { service.openProjectMcpSourceFolder(occurrence) }
             }.onSuccess { opened ->
                 discoverySourceActionMessage = "已打开 MCP 来源文件夹：$opened"
             }.onFailure { error ->
-                discoverySourceActionMessage = error.message ?: "打开 MCP 来源文件夹失败。"
+                discoverySourceErrorMessage = error.message ?: "打开 MCP 来源文件夹失败。"
             }
             isBusy = false
         }
@@ -575,12 +767,13 @@ fun ManagedMcpLibraryContent(
             isBusy = true
             errorMessage = null
             discoverySourceActionMessage = null
+            discoverySourceErrorMessage = null
             runCatching {
                 withContext(Dispatchers.IO) { service.loadProjectMcpSourcePreview(occurrence) }
             }.onSuccess { preview ->
                 sourceFilePreview = preview
             }.onFailure { error ->
-                discoverySourceActionMessage = error.message ?: "读取 MCP 来源失败。"
+                discoverySourceErrorMessage = error.message ?: "读取 MCP 来源失败。"
             }
             isBusy = false
         }
@@ -601,14 +794,17 @@ fun ManagedMcpLibraryContent(
     ) {
         val central = mcps.firstOrNull { item -> item.artifact.id == centralArtifactId } ?: run {
             val message = "中央 MCP 已变化，请刷新制品库后重试。"
-            if (surface == McpProjectComparisonSurface.DISCOVERY) discoverySourceActionMessage = message
+            if (surface == McpProjectComparisonSurface.DISCOVERY) discoverySourceErrorMessage = message
             else errorMessage = message
             return
         }
         scope.launch {
             isBusy = true
             errorMessage = null
-            if (surface == McpProjectComparisonSurface.DISCOVERY) discoverySourceActionMessage = null
+            if (surface == McpProjectComparisonSurface.DISCOVERY) {
+                discoverySourceActionMessage = null
+                discoverySourceErrorMessage = null
+            }
             runCatching {
                 withContext(Dispatchers.IO) {
                     service.compareProjectMcpWithCentral(occurrence, central.artifact.id)
@@ -633,7 +829,7 @@ fun ManagedMcpLibraryContent(
                     )
                 } else {
                     val message = error.message ?: "对比项目 MCP 与中央制品库失败。"
-                    if (surface == McpProjectComparisonSurface.DISCOVERY) discoverySourceActionMessage = message
+                    if (surface == McpProjectComparisonSurface.DISCOVERY) discoverySourceErrorMessage = message
                     else errorMessage = message
                 }
             }
@@ -769,11 +965,12 @@ fun ManagedMcpLibraryContent(
             isBusy = true
             errorMessage = null
             discoverySourceActionMessage = null
+            discoverySourceErrorMessage = null
             val central = mcps.firstOrNull { item -> item.artifact.id == request.centralArtifactId }
             if (central == null) {
                 val message = "中央 MCP 已变化，请刷新制品库后重试。"
                 if (request.surface == McpProjectComparisonSurface.DISCOVERY) {
-                    discoverySourceActionMessage = message
+                    discoverySourceErrorMessage = message
                 } else {
                     errorMessage = message
                 }
@@ -783,13 +980,10 @@ fun ManagedMcpLibraryContent(
             runCatching {
                 withContext(Dispatchers.IO) {
                     projectWorkspaceService.refreshProject(request.occurrence.projectId)
-                    val refreshedOccurrence = service.listMcpServerOccurrences().firstOrNull { candidate ->
-                        candidate.projectId == request.occurrence.projectId &&
-                            candidate.tool == request.occurrence.tool &&
-                            candidate.sourcePath.toAbsolutePath().normalize() ==
-                            request.occurrence.sourcePath.toAbsolutePath().normalize() &&
-                            candidate.server.name == request.occurrence.server.name
-                    } ?: error(
+                    val refreshedOccurrence = findRefreshedMcpOccurrence(
+                        previous = request.occurrence,
+                        candidates = service.listMcpServerOccurrences(),
+                    ) ?: error(
                         "刷新后未找到 ${request.occurrence.projectName} 中的 MCP Server " +
                             request.occurrence.server.name + "，请检查项目配置。",
                     )
@@ -813,14 +1007,25 @@ fun ManagedMcpLibraryContent(
                 )
                 val reloadFailure = runCatching { reload(central.artifact.id) }.exceptionOrNull()
                 if (reloadFailure == null) {
-                    statusMessage = "已刷新 ${refreshedOccurrence.projectName} 并重新生成 MCP 对比。"
+                    if (request.surface == McpProjectComparisonSurface.DISCOVERY) {
+                        discoverySourceActionMessage =
+                            "已刷新 ${refreshedOccurrence.projectName} 并重新生成 MCP 对比。"
+                    } else {
+                        statusMessage = "已刷新 ${refreshedOccurrence.projectName} 并重新生成 MCP 对比。"
+                    }
                 } else {
-                    errorMessage = "已刷新 ${refreshedOccurrence.projectName} 并生成对比，但项目关系列表刷新失败。"
+                    val message =
+                        "已刷新 ${refreshedOccurrence.projectName} 并生成对比，但项目关系列表刷新失败。"
+                    if (request.surface == McpProjectComparisonSurface.DISCOVERY) {
+                        discoverySourceErrorMessage = message
+                    } else {
+                        errorMessage = message
+                    }
                 }
             }.onFailure { error ->
                 val message = error.message ?: "刷新项目并继续 MCP 对比失败。"
                 if (request.surface == McpProjectComparisonSurface.DISCOVERY) {
-                    discoverySourceActionMessage = message
+                    discoverySourceErrorMessage = message
                 } else {
                     errorMessage = message
                 }
@@ -838,6 +1043,7 @@ fun ManagedMcpLibraryContent(
                 .onSuccess { loaded ->
                     importCandidates = loaded
                     selectedImportNames = loaded.mapTo(linkedSetOf()) { it.server.name }
+                    fileEnvChoices = emptyMap()
                 }
                 .onFailure { error -> errorMessage = error.message ?: "读取 MCP 配置失败。" }
             isBusy = false
@@ -846,16 +1052,26 @@ fun ManagedMcpLibraryContent(
 
     /** 确认后逐条导入所选候选；任何一条失败都会保留弹窗和失败提示，已成功项仍是有效 Revision。 */
     fun confirmFileImport(candidates: List<McpFileImportCandidate>) {
+        val unresolved = candidates.firstOrNull { candidate ->
+            candidate.envFilePlan?.variables?.isNotEmpty() == true && candidate.server.name !in fileEnvChoices
+        }
+        if (unresolved != null) {
+            pendingFileEnvCandidate = unresolved
+            return
+        }
         scope.launch {
             isBusy = true
             errorMessage = null
             runCatching {
                 withContext(Dispatchers.IO) {
-                    candidates.map(service::importMcpFileCandidate)
+                    candidates.map { candidate ->
+                        service.importMcpFileCandidate(candidate, fileEnvChoices[candidate.server.name].orEmpty())
+                    }
                 }
             }.onSuccess { imported ->
                 importCandidates = null
                 selectedImportNames = emptySet()
+                fileEnvChoices = emptyMap()
                 reload(imported.lastOrNull()?.artifact?.id)
                 statusMessage = "已导入 ${imported.size} 个中央 MCP Server。"
             }.onFailure { error -> errorMessage = error.message ?: "导入 MCP 配置失败。" }
@@ -1112,12 +1328,29 @@ fun ManagedMcpLibraryContent(
             initialQuery = discoveryQuery,
             isBusy = isBusy,
             actionMessage = discoverySourceActionMessage,
+            errorMessage = discoverySourceErrorMessage,
             pendingRefresh = pendingProjectRefresh?.takeIf { request ->
                 request.surface == McpProjectComparisonSurface.DISCOVERY
             },
-            onDismiss = { showDiscovery = false },
+            pendingImportRefresh = pendingProjectImportRefresh,
+            pendingEnvFileImport = pendingDiscoveryEnvImport,
+            onDismiss = {
+                showDiscovery = false
+                pendingProjectImportRefresh = null
+                pendingDiscoveryEnvImport = null
+                pendingProjectRefresh = pendingProjectRefresh?.takeIf { request ->
+                    request.surface != McpProjectComparisonSurface.DISCOVERY
+                }
+            },
             onDismissRefresh = { pendingProjectRefresh = null },
             onConfirmRefresh = ::confirmProjectRefreshAndCompare,
+            onDismissImportRefresh = { pendingProjectImportRefresh = null },
+            onConfirmImportRefresh = ::confirmProjectRefreshAndImport,
+            onDismissEnvFileImport = { pendingDiscoveryEnvImport = null },
+            onConfirmEnvFileImport = { pending, choices ->
+                pendingDiscoveryEnvImport = null
+                performDiscoveryImport(pending.occurrence, choices)
+            },
             onImport = ::importDiscovery,
             onOpenFolder = ::openDiscoverySourceFolder,
             onView = ::viewDiscoverySource,
@@ -1142,8 +1375,41 @@ fun ManagedMcpLibraryContent(
             onDismiss = {
                 importCandidates = null
                 selectedImportNames = emptySet()
+                fileEnvChoices = emptyMap()
+                pendingFileEnvCandidate = null
             },
             onConfirm = { confirmFileImport(candidates.filter { it.server.name in selectedImportNames }) },
+        )
+    }
+    pendingFileEnvCandidate?.let { candidate ->
+        val plan = requireNotNull(candidate.envFilePlan)
+        McpEnvFileDecisionDialog(
+            plan = plan,
+            isBusy = isBusy,
+            onDismiss = {
+                // “取消导入”取消整个文件导入，而不是只跳过当前 Server，避免半确认状态造成误解。
+                pendingFileEnvCandidate = null
+                importCandidates = null
+                selectedImportNames = emptySet()
+                fileEnvChoices = emptyMap()
+            },
+            onConfirm = { choices ->
+                fileEnvChoices = fileEnvChoices + (candidate.server.name to choices)
+                pendingFileEnvCandidate = null
+                val selected = importCandidates.orEmpty().filter { it.server.name in selectedImportNames }
+                confirmFileImport(selected)
+            },
+        )
+    }
+    pendingEditorEnvSave?.let { pending ->
+        McpEnvFileDecisionDialog(
+            plan = pending.plan,
+            isBusy = isBusy,
+            onDismiss = { pendingEditorEnvSave = null },
+            onConfirm = { choices ->
+                pendingEditorEnvSave = null
+                saveServer(pending.server, pending.artifactId, choices)
+            },
         )
     }
     editorInitial?.let { initial ->
@@ -1161,7 +1427,7 @@ fun ManagedMcpLibraryContent(
                     previews = previews,
                 )
             },
-            onSave = ::saveServer,
+            onSave = { server -> saveServer(server) },
         )
     }
     targetPreviewSession?.let { session ->
@@ -1172,6 +1438,41 @@ fun ManagedMcpLibraryContent(
                 session.testResultTarget?.let { target -> saveTestResult(target, result) }
             },
             onDismiss = { targetPreviewSession = null },
+        )
+    }
+    pendingLibraryProjectRefreshChanges.takeIf { changes -> changes.isNotEmpty() }?.let { changes ->
+        val changedFileCount = changes.sumOf { change -> change.changedPaths.size }
+        AlertDialog(
+            onDismissRequest = {
+                if (!isBusy) pendingLibraryProjectRefreshChanges = emptyList()
+            },
+            title = { Text("检测到项目 MCP 配置变化") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "发现 ${changes.size} 个项目的 $changedFileCount 个 MCP 配置 Hash 已变化。" +
+                            "是否刷新这些项目的扫描缓存？",
+                    )
+                    Text(
+                        changes.joinToString("、") { change -> change.projectName },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp,
+                    )
+                    Text("确认只会重新扫描所列项目，不会修改项目 MCP 配置文件。", fontSize = 12.sp)
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isBusy,
+                    onClick = { confirmLibraryProjectRefresh(changes) },
+                ) { Text("确认刷新") }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isBusy,
+                    onClick = { pendingLibraryProjectRefreshChanges = emptyList() },
+                ) { Text("暂不刷新") }
+            },
         )
     }
     pendingProjectRefresh
@@ -1506,7 +1807,9 @@ internal val McpLibraryTableHeaders = listOf(
 private fun mcpUserSyncStateColor(state: CentralUserMcpSyncState): Color = when (state) {
     CentralUserMcpSyncState.SYNCED -> McpSuccess
     CentralUserMcpSyncState.DIFFERENT -> McpWarning
-    CentralUserMcpSyncState.UNAVAILABLE -> MaterialTheme.colorScheme.error
+    CentralUserMcpSyncState.UNAVAILABLE,
+    CentralUserMcpSyncState.UNSUPPORTED,
+    -> MaterialTheme.colorScheme.error
     CentralUserMcpSyncState.NOT_SYNCED,
     CentralUserMcpSyncState.INACTIVE,
     -> McpMuted
@@ -2005,6 +2308,7 @@ internal enum class McpProjectUserLevelHint(val displayName: String) {
     REMOVABLE("已同步至用户级，项目级可移除"),
     SYNCED_PROJECT_DIFFERENT("用户级已同步，项目级内容需核对"),
     DIFFERENT("用户级存在不同配置"),
+    UNSUPPORTED("用户级配置需转换"),
     NOT_SYNCED("用户级未同步"),
     UNAVAILABLE("用户级状态无法判断"),
     INACTIVE("中央已停用，无法判断用户级同步"),
@@ -2033,6 +2337,7 @@ internal fun mcpProjectUserLevelHint(
         McpProjectUserLevelHint.SYNCED_PROJECT_DIFFERENT
     }
     CentralUserMcpSyncState.DIFFERENT -> McpProjectUserLevelHint.DIFFERENT
+    CentralUserMcpSyncState.UNSUPPORTED -> McpProjectUserLevelHint.UNSUPPORTED
     CentralUserMcpSyncState.NOT_SYNCED -> McpProjectUserLevelHint.NOT_SYNCED
     CentralUserMcpSyncState.UNAVAILABLE -> McpProjectUserLevelHint.UNAVAILABLE
     CentralUserMcpSyncState.INACTIVE -> McpProjectUserLevelHint.INACTIVE
@@ -2046,6 +2351,7 @@ private fun McpProjectUserLevelBadge(hint: McpProjectUserLevelHint) {
         McpProjectUserLevelHint.SYNCED_PROJECT_DIFFERENT,
         McpProjectUserLevelHint.DIFFERENT,
         McpProjectUserLevelHint.INACTIVE,
+        McpProjectUserLevelHint.UNSUPPORTED,
         -> Color(0xFFFEF3C7) to McpWarning
         McpProjectUserLevelHint.NOT_SYNCED,
         McpProjectUserLevelHint.UNAVAILABLE,
@@ -2435,9 +2741,15 @@ private fun sha256Text(text: String): String = MessageDigest.getInstance("SHA-25
  * 项目发现弹窗把相同 Server 的多个项目副本聚合展示，并支持按名称、传输类型、工具或项目查询。
  *
  * @param initialQuery 打开弹窗时的查询条件；项目详情跳转传 MCP 名称，手动打开传空字符串。
+ * @param actionMessage 当前窗口内的成功或普通操作反馈；为空时不展示。
+ * @param errorMessage 当前窗口内的失败反馈；必须在二级窗口中展示，不能穿透到父页面。
  * @param pendingRefresh 当前项目发现来源触发的扫描缓存刷新确认；为空时不显示二级确认框。
  * @param onDismissRefresh 取消刷新确认，仅清理该请求，不关闭项目发现窗口。
  * @param onConfirmRefresh 确认刷新指定项目并自动继续原中央对比。
+ * @param pendingImportRefresh 项目导入因 Hash 过期等待确认的单项目刷新请求。
+ * @param pendingEnvFileImport 项目导入等待用户逐项处理 Cursor envFile 的短生命周期计划。
+ * @param onDismissImportRefresh 取消导入刷新，只清理请求并保留项目发现窗口。
+ * @param onConfirmImportRefresh 确认刷新指定项目并继续原 MCP 导入。
  * @param onOpenFolder 打开某个具体项目物理来源所在文件夹；不能在组级默认选择第一项。
  * @param onView 查看某个具体项目物理来源的有界只读共享配置正文。
  * @param onCompareWithCentral 对比具体来源与该分组关联的中央 ACTIVE Server。
@@ -2448,11 +2760,18 @@ private fun McpDiscoveryDialog(
     initialQuery: String,
     isBusy: Boolean,
     actionMessage: String?,
+    errorMessage: String?,
     pendingRefresh: PendingMcpProjectRefresh?,
+    pendingImportRefresh: PendingMcpProjectImportRefresh?,
+    pendingEnvFileImport: PendingMcpEnvFileDiscoveryImport?,
     onDismiss: () -> Unit,
     onDismissRefresh: () -> Unit,
     onConfirmRefresh: (PendingMcpProjectRefresh) -> Unit,
-    onImport: (DiscoveredMcpGroup) -> Unit,
+    onDismissImportRefresh: () -> Unit,
+    onConfirmImportRefresh: (PendingMcpProjectImportRefresh) -> Unit,
+    onDismissEnvFileImport: () -> Unit,
+    onConfirmEnvFileImport: (PendingMcpEnvFileDiscoveryImport, Map<String, McpEnvFileValueChoice>) -> Unit,
+    onImport: (McpServerOccurrence) -> Unit,
     onOpenFolder: (McpServerOccurrence) -> Unit,
     onView: (McpServerOccurrence) -> Unit,
     onCompareWithCentral: (McpServerOccurrence, String) -> Unit,
@@ -2480,7 +2799,10 @@ private fun McpDiscoveryDialog(
                     )
                 }
                 actionMessage?.let { message ->
-                    Text(message, color = McpWarning, fontSize = 11.sp)
+                    Text(message, color = McpSuccess, fontSize = 11.sp)
+                }
+                errorMessage?.let { message ->
+                    Text(message, color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
                 }
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     items(visibleGroups, key = { "${it.name}:${it.contentHash}" }) { group ->
@@ -2552,7 +2874,8 @@ private fun McpDiscoveryDialog(
                                             contentPadding = PaddingValues(horizontal = 6.dp),
                                         ) { Text("对比", fontSize = 10.sp) }
                                         Button(
-                                            onClick = { onImport(group) },
+                                            // 每个按钮必须绑定当前物理来源；同组第一项可能属于其它项目或工具。
+                                            onClick = { onImport(occurrence) },
                                             enabled = !isBusy && group.state != DiscoveredMcpLibraryState.SAME_AS_CENTRAL,
                                             modifier = Modifier.weight(1f),
                                             contentPadding = PaddingValues(horizontal = 6.dp),
@@ -2606,6 +2929,48 @@ private fun McpDiscoveryDialog(
                 },
             )
         }
+        pendingImportRefresh?.let { request ->
+            /*
+             * 导入刷新确认必须属于项目发现 DialogWindow；这样错误提示、确认和续作始终处于同一二级
+             * 操作上下文，不会再次落到被窗口遮挡的制品库父页面。
+             */
+            AlertDialog(
+                onDismissRequest = {
+                    if (!isBusy) onDismissImportRefresh()
+                },
+                title = { Text("检测到项目 MCP 配置已变化") },
+                text = {
+                    Text(
+                        "${request.occurrence.projectName} 的 MCP 配置 Hash 与最近一次扫描缓存不一致。" +
+                            "确认后将只读刷新该项目，并继续导入 ${request.occurrence.server.name}。",
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !isBusy,
+                        onClick = { onConfirmImportRefresh(request) },
+                    ) { Text("确认刷新并导入") }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !isBusy,
+                        onClick = onDismissImportRefresh,
+                    ) { Text("取消") }
+                },
+            )
+        }
+        pendingEnvFileImport?.let { pending ->
+            /*
+             * envFile 决策必须在项目发现 DialogWindow 的组合树内创建。这样 Compose Desktop 会把
+             * 当前项目发现窗口设为原生 owner，决策框不会错误挂到制品库主窗口或落到二级框背后。
+             */
+            McpEnvFileDecisionDialog(
+                plan = pending.plan,
+                isBusy = isBusy,
+                onDismiss = onDismissEnvFileImport,
+                onConfirm = { choices -> onConfirmEnvFileImport(pending, choices) },
+            )
+        }
     }
 }
 
@@ -2619,6 +2984,27 @@ internal fun mcpProjectDiscoveryButtonLabel(count: Int): String {
     require(count >= 0) { "MCP 项目发现数量不能为负数。" }
     return if (count > 0) "项目发现 ($count)" else "项目发现"
 }
+
+/**
+ * 在单项目扫描刷新后重新定位用户原先选择的 MCP 物理来源。
+ *
+ * 匹配必须同时保留项目、工具、规范化共享配置路径和 Server 名四重身份；新的整文件 Hash 只从刷新后
+ * 候选取得，禁止继续使用 [previous] 的旧 Hash。若 Server 被删除、改名、移到其它配置或切换工具，
+ * 返回 `null` 让调用方安全失败，不能回退到同名分组的第一项。
+ *
+ * @param previous 刷新前用户明确点击的来源，只用作稳定身份定位。
+ * @param candidates 刷新后从最新 SQLite 扫描缓存解析出的全部 MCP Server 来源。
+ * @return 唯一匹配的刷新后来源；不存在或出现重复身份时返回 `null`，不执行任何 IO。
+ */
+internal fun findRefreshedMcpOccurrence(
+    previous: McpServerOccurrence,
+    candidates: List<McpServerOccurrence>,
+): McpServerOccurrence? = candidates.filter { candidate ->
+    candidate.projectId == previous.projectId &&
+        candidate.tool == previous.tool &&
+        candidate.sourcePath.toAbsolutePath().normalize() == previous.sourcePath.toAbsolutePath().normalize() &&
+        candidate.server.name == previous.server.name
+}.singleOrNull()
 
 /** 只有已关联且中央 ACTIVE 可用的项目发现结果才能进入中央对比。 */
 internal fun mcpDiscoveryCanCompareWithCentral(group: DiscoveredMcpGroup): Boolean =
@@ -2769,6 +3155,8 @@ private fun McpEditorDialog(
     var url by remember(initial) { mutableStateOf(initial.url.orEmpty()) }
     var arguments by remember(initial) { mutableStateOf(initial.arguments.joinToString("\n")) }
     var workingDirectory by remember(initial) { mutableStateOf(initial.workingDirectory.orEmpty()) }
+    val initialCursorEnvironmentFile = remember(initial) { mcpEditorCursorEnvFile(initial) }
+    var cursorEnvironmentFile by remember(initial) { mutableStateOf(initialCursorEnvironmentFile) }
     val initialAuthentication = remember(initial) { mcpEditorAuthentication(initial) }
     var authentication by remember(initial) { mutableStateOf(initialAuthentication) }
     val initialRows = remember(initial) { mcpEditorRows(initial) }
@@ -2783,12 +3171,23 @@ private fun McpEditorDialog(
                 url = initial.url.orEmpty(),
                 arguments = initial.arguments.joinToString("\n"),
                 workingDirectory = initial.workingDirectory.orEmpty(),
+                cursorEnvironmentFile = initialCursorEnvironmentFile,
                 authentication = initialAuthentication,
                 rows = initialRows,
             )
         }.getOrNull()
     }
-    val currentServerForSave = remember(name, transport, command, url, arguments, workingDirectory, authentication, configRows) {
+    val currentServerForSave = remember(
+        name,
+        transport,
+        command,
+        url,
+        arguments,
+        workingDirectory,
+        cursorEnvironmentFile,
+        authentication,
+        configRows,
+    ) {
         runCatching {
             buildEditedMcpServer(
                 original = initial,
@@ -2798,6 +3197,7 @@ private fun McpEditorDialog(
                 url = url,
                 arguments = arguments,
                 workingDirectory = workingDirectory,
+                cursorEnvironmentFile = cursorEnvironmentFile,
                 authentication = authentication,
                 rows = configRows,
             )
@@ -2809,6 +3209,7 @@ private fun McpEditorDialog(
         url != initial.url.orEmpty() ||
         arguments != initial.arguments.joinToString("\n") ||
         workingDirectory != initial.workingDirectory.orEmpty() ||
+        cursorEnvironmentFile != initialCursorEnvironmentFile ||
         authentication != initialAuthentication ||
         configRows != initialRows
     val hasPendingSaveChanges = hasMcpEditorSaveChanges(
@@ -2900,6 +3301,27 @@ private fun McpEditorDialog(
                             enabled = !isBusy,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        HorizontalDivider(color = McpPanelBorder)
+                        McpEditorFieldLabel("Cursor envFile（仅 Cursor，可选）")
+                        McpCompactEditorField(
+                            value = cursorEnvironmentFile,
+                            onValueChange = {
+                                cursorEnvironmentFile = it
+                                localError = null
+                            },
+                            placeholder = "例如 E:\\mcp-tools\\server\\.env",
+                            enabled = !isBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            if (cursorEnvironmentFile.isBlank()) {
+                                "留空表示不使用；需要跨端同步时，请在下方显式添加变量引用。"
+                            } else {
+                                "保存时会自动提取 dotenv 变量名并移除该路径；变量值不会进入中央库、Hash 或目标配置。"
+                            },
+                            color = if (cursorEnvironmentFile.isBlank()) McpMuted else McpWarning,
+                            fontSize = 9.sp,
+                        )
                     } else {
                         McpEditorFieldLabel("URL")
                         McpCompactEditorField(
@@ -2954,6 +3376,7 @@ private fun McpEditorDialog(
                                     url = url,
                                     arguments = arguments,
                                     workingDirectory = workingDirectory,
+                                    cursorEnvironmentFile = cursorEnvironmentFile,
                                     authentication = authentication,
                                     rows = configRows,
                                 )
@@ -2977,6 +3400,7 @@ private fun McpEditorDialog(
                                 url = url,
                                 arguments = arguments,
                                 workingDirectory = workingDirectory,
+                                cursorEnvironmentFile = cursorEnvironmentFile,
                                 authentication = authentication,
                                 rows = configRows,
                             )
@@ -3054,7 +3478,11 @@ private fun McpTargetPreviewDialog(
                             previews.forEach { preview ->
                                 TextButton(onClick = { selectedTool = preview.tool }) {
                                     Text(
-                                        preview.tool.displayName,
+                                        if (preview.compatibilityIssues.isEmpty()) {
+                                            preview.tool.displayName
+                                        } else {
+                                            "${preview.tool.displayName} · 需转换"
+                                        },
                                         color = if (preview.tool == selectedTool) {
                                             MaterialTheme.colorScheme.primary
                                         } else {
@@ -3075,20 +3503,47 @@ private fun McpTargetPreviewDialog(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                         )
-                        Surface(
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
-                            shape = RoundedCornerShape(8.dp),
-                            color = Color(0xFF0F172A),
-                            border = BorderStroke(1.dp, Color(0xFF1E293B)),
-                        ) {
-                            Box(Modifier.fillMaxSize().padding(12.dp)) {
-                                Text(
-                                    selectedPreview.content,
-                                    color = Color(0xFFE2E8F0),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-                                )
+                        if (selectedPreview.compatibilityIssues.isEmpty()) {
+                            Surface(
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xFF0F172A),
+                                border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                            ) {
+                                Box(Modifier.fillMaxSize().padding(12.dp)) {
+                                    Text(
+                                        selectedPreview.content,
+                                        color = Color(0xFFE2E8F0),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                                    )
+                                }
+                            }
+                        } else {
+                            Surface(
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xFFFFFBEB),
+                                border = BorderStroke(1.dp, Color(0xFFFDE68A)),
+                            ) {
+                                Column(
+                                    Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        "当前草稿需转换后才能同步到 ${selectedPreview.tool.displayName}",
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    selectedPreview.compatibilityIssues.forEach { issue ->
+                                        Text("• $issue", color = McpWarning, fontSize = 11.sp)
+                                    }
+                                    Text(
+                                        "未生成目标配置，避免把不受支持的字段误认为可直接写入。",
+                                        color = McpMuted,
+                                        fontSize = 10.sp,
+                                    )
+                                }
                             }
                         }
                     }
@@ -3236,7 +3691,7 @@ private fun mcpCliTestStatusLabel(
     result.passed -> "已通过"
     result.status == McpPreviewCliTestStatus.CONNECTED_WITH_CLI_WARNING -> "已连接/CLI 警告"
     result.status == McpPreviewCliTestStatus.CLI_UNAVAILABLE -> "CLI 不可用"
-    result.status == McpPreviewCliTestStatus.INCOMPATIBLE -> "不兼容"
+    result.status == McpPreviewCliTestStatus.INCOMPATIBLE -> "需转换"
     result.status == McpPreviewCliTestStatus.CONNECTION_FAILED -> "连接失败"
     result.status == McpPreviewCliTestStatus.PROBE_UNSUPPORTED -> "暂不支持"
     else -> "需处理"
@@ -3310,7 +3765,7 @@ private fun McpCliTestResultCard(
         passed -> "通过"
         result.status == McpPreviewCliTestStatus.CONNECTED_WITH_CLI_WARNING -> "协议已连接 / CLI 需处理"
         result.status == McpPreviewCliTestStatus.CLI_UNAVAILABLE -> "CLI 不可用"
-        result.status == McpPreviewCliTestStatus.INCOMPATIBLE -> "不兼容"
+        result.status == McpPreviewCliTestStatus.INCOMPATIBLE -> "需转换"
         result.status == McpPreviewCliTestStatus.CONNECTION_FAILED -> "连接失败"
         result.status == McpPreviewCliTestStatus.PROBE_UNSUPPORTED -> "暂不支持"
         else -> "需处理"
@@ -3742,6 +4197,10 @@ private fun McpConfigurationTipsPanel() {
             McpConfigurationTipLine(
                 "环境变量引用",
                 "应用只保存变量名；实际值由启动 Codex、Cursor 或 Claude 的运行环境提供。",
+            )
+            McpConfigurationTipLine(
+                "Cursor envFile",
+                "保存时自动提取变量名并转换为三端引用；变量值不保留，仍由各工具启动环境提供。",
             )
             Text(
                 "跨工具占位符由应用自动转换：Codex 使用原生环境变量字段，Cursor 使用 \${env:VAR}，Claude 使用 \${VAR}。",

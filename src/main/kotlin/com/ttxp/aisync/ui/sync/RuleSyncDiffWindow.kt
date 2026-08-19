@@ -9,10 +9,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -37,7 +43,20 @@ import com.ttxp.aisync.ui.artifacts.RuleSideBySideDiff
  */
 @Composable
 internal fun RuleSyncDiffWindow(operation: RuleSyncPlanOperation, onDismiss: () -> Unit) {
-    val diff = operation.contentDiff
+    val surfaces = remember(operation.contentDiff, operation.auxiliaryContainerDiff) {
+        buildList {
+            operation.contentDiff?.let { add(RuleDiffSurface("Rule 正文", operation.targetPath.toString(), it)) }
+            operation.auxiliaryContainerDiff?.let { add(RuleDiffSurface("AGENTS.md 引用", "AGENTS.md", it)) }
+        }
+    }
+    // 若 Guidance 正文未变而只有 AGENTS ref 需要修复，打开窗口时直接定位实际变化，避免用户误以为
+    // “正文无变化”就是整条 Bundle 无变化；仍可通过页签切回正文核对。
+    val firstChangedSurface = surfaces.indexOfFirst { it.diff.changeType != RuleContentChangeType.NO_CHANGE }
+        .coerceAtLeast(0)
+    var selectedSurfaceIndex by remember(operation.subscriptionId, surfaces) {
+        mutableIntStateOf(firstChangedSurface)
+    }
+    val selectedSurface = surfaces.getOrNull(selectedSurfaceIndex)
     val dialogState = rememberDialogState(width = 1180.dp, height = 760.dp)
     DialogWindow(
         onCloseRequest = onDismiss,
@@ -59,7 +78,7 @@ internal fun RuleSyncDiffWindow(operation: RuleSyncPlanOperation, onDismiss: () 
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            operation.targetPath.toString(),
+                            selectedSurface?.pathLabel ?: operation.targetPath.toString(),
                             fontSize = 9.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -67,13 +86,25 @@ internal fun RuleSyncDiffWindow(operation: RuleSyncPlanOperation, onDismiss: () 
                         )
                     }
                     Text(
-                        diff?.let(::ruleSyncDiffSummary) ?: "当前操作没有可展示的正文 Diff",
+                        selectedSurface?.diff?.let(::ruleSyncDiffSummary) ?: "当前操作没有可展示的 Diff",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     TextButton(onClick = onDismiss) { Text("关闭") }
                 }
                 HorizontalDivider(color = SyncBorder)
+                if (surfaces.size > 1) {
+                    SecondaryTabRow(selectedTabIndex = selectedSurfaceIndex) {
+                        surfaces.forEachIndexed { index, surface ->
+                            Tab(
+                                selected = selectedSurfaceIndex == index,
+                                onClick = { selectedSurfaceIndex = index },
+                                text = { Text(surface.label, fontSize = 11.sp) },
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = SyncBorder)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth().background(Color.White)
                         .padding(horizontal = 14.dp, vertical = 9.dp),
@@ -83,15 +114,15 @@ internal fun RuleSyncDiffWindow(operation: RuleSyncPlanOperation, onDismiss: () 
                     Text("同步期望", modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                 }
                 HorizontalDivider(color = SyncBorder)
-                if (diff == null) {
+                if (selectedSurface == null) {
                     androidx.compose.foundation.layout.Box(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("当前计划没有正文变化预览。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("当前计划没有可展示的变化预览。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 } else {
-                    RuleSideBySideDiff(diff = diff, modifier = Modifier.weight(1f).fillMaxWidth())
+                    RuleSideBySideDiff(diff = selectedSurface.diff, modifier = Modifier.weight(1f).fillMaxWidth())
                 }
                 HorizontalDivider(color = SyncBorder)
                 Row(
@@ -110,6 +141,13 @@ internal fun RuleSyncDiffWindow(operation: RuleSyncPlanOperation, onDismiss: () 
         }
     }
 }
+
+/** Rule Diff 窗口中的一个只读文件表面；正文与 AGENTS 辅助入口保持各自路径和统计语义。 */
+private data class RuleDiffSurface(
+    val label: String,
+    val pathLabel: String,
+    val diff: com.ttxp.aisync.domain.RuleContentDiff,
+)
 
 /** 将正文变化类型与增删统计压缩为窗口顶部摘要；统计不可用时不伪造零值。 */
 private fun ruleSyncDiffSummary(diff: com.ttxp.aisync.domain.RuleContentDiff): String {

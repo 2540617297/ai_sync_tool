@@ -44,8 +44,9 @@ data class SecretRef(
 /**
  * MCP 环境变量或 Header 的安全值。
  *
- * 普通非敏感字符串可以使用 [Literal]；疑似 Token、密码、认证 Header 或显式环境变量占位符
- * 必须转换为 [Secret]，防止明文进入中央模型、日志或结构化 Diff。
+ * 用户明确选择普通值时使用 [Literal]，包括名称疑似 Token/密码的字段；UI 应告知其会进入中央快照、
+ * Hash 和目标配置，但不得代替用户强制改变选择。显式环境变量占位符或用户选择“环境变量”时使用
+ * [Secret]，从而只保存引用元数据。
  */
 sealed interface McpConfigValue {
     /** 非敏感、允许进入中央快照的普通文本。 */
@@ -81,9 +82,9 @@ sealed interface McpRawValue {
  * @property arguments STDIO 参数，保持原始顺序。
  * @property url HTTP/SSE 端点；STDIO 时为空。
  * @property workingDirectory STDIO 子进程工作目录；允许相对路径文本，写入前必须按目标工具校验。
- * @property environment 传递给子进程的环境变量；敏感值必须使用 [McpConfigValue.Secret]。
+ * @property environment 传递给子进程的环境变量；Literal 或 Secret 由用户显式选择，疑似敏感只警告。
  * @property forwardedEnvironmentVariables 只转发变量名、不读取变量值的环境变量列表。
- * @property headers 静态 HTTP Header；认证字段必须转换为 SecretRef。
+ * @property headers 静态 HTTP Header；认证字段允许用户明确选择 Literal，但 UI 必须提示持久化风险。
  * @property environmentHeaders Header 名到环境变量名的映射，本身不包含密钥。
  * @property bearerToken 从环境变量读取 Bearer Token 的显式引用。
  * @property enabled 是否启用；为空表示沿用目标工具默认值。
@@ -240,7 +241,58 @@ data class McpFileImportCandidate(
     val sourceTool: ToolType,
     val server: McpServerDefinition,
     val warnings: List<String>,
+    /** 非空时必须先取得用户逐项决策；对象仅存活于当前导入窗口，不得写入日志或数据库。 */
+    val envFilePlan: McpEnvFileImportPlan? = null,
 )
+
+/** 用户对 Cursor `envFile` 中单个变量作出的显式导入决策。 */
+enum class McpEnvFileValueChoice {
+    /** 把 dotenv 实际值作为普通值写入中央 Revision；值会参与 Hash，并投影到三端配置。 */
+    LITERAL,
+
+    /** 把实际值写入 Windows 当前用户环境变量，中央 Revision 只保存变量名引用。 */
+    USER_ENVIRONMENT,
+
+    /** 本次不把该变量转成 env；中央保留原始 envFile，使编辑器和 Cursor 仍可使用该声明。 */
+    IGNORE,
+}
+
+/**
+ * `envFile` 中一个仅供交互使用的短生命周期变量。
+ *
+ * 实际值刻意放在私有字段中，默认字符串表示永远脱敏，避免 Compose 状态、异常或调试输出无意泄露。
+ * UI 只有在用户主动展开预览或确认“值/环境变量”时才通过 [revealValue] 读取；对象不得持久化。
+ */
+class McpEnvFileVariable(
+    val name: String,
+    private val value: String,
+    val suspectedSecret: Boolean,
+) {
+    /** 返回当前内存中的 dotenv 实际值；调用方不得记录、序列化或加入普通错误消息。 */
+    fun revealValue(): String = value
+
+    override fun toString(): String =
+        "McpEnvFileVariable(name=$name, value=<redacted>, suspectedSecret=$suspectedSecret)"
+}
+
+/**
+ * Cursor `envFile` 的待决策导入计划。
+ *
+ * @property server 原始统一 Server，仍携带 `envFile`，仅用于最终转换。
+ * @property configurationPath 解析相对 dotenv 路径的原始配置文件位置。
+ * @property variables 排除显式 `env` 重复键后，需要用户逐项选择的变量。
+ * @property shadowedVariableNames 已由 Server 显式 `env` 覆盖、不会重复询问的变量名。
+ */
+class McpEnvFileImportPlan(
+    val server: McpServerDefinition,
+    val configurationPath: Path?,
+    val variables: List<McpEnvFileVariable>,
+    val shadowedVariableNames: List<String>,
+) {
+    override fun toString(): String =
+        "McpEnvFileImportPlan(server=${server.name}, variables=${variables.map { it.name }}, " +
+            "shadowedVariableNames=$shadowedVariableNames)"
+}
 
 /**
  * 同步中心展示的中央 MCP 摘要。

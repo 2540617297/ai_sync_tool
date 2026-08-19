@@ -388,7 +388,14 @@ class RuleSyncPlanningService(
                     agentsEntryHash = desiredEntry.contentHash,
                 )
             }
-            val desiredAgentsHash = sha256(desiredAgentsText.toByteArray(StandardCharsets.UTF_8))
+            val desiredAgentsBytes = desiredAgentsText.toByteArray(StandardCharsets.UTF_8)
+            val desiredAgentsHash = sha256(desiredAgentsBytes)
+            // AGENTS 是多条 Codex Guidance 共享的辅助容器；Diff 必须基于本次合并后的最终字节，不能
+            // 为每条订阅单独渲染，否则多 Rule 计划会遗漏同批次其它 ref 或展示并不存在的中间状态。
+            val agentsDiff = contentDiffService.compare(
+                originalAgents.takeIf { Files.isRegularFile(agentsPath) },
+                desiredAgentsBytes,
+            )
             val encodedManifest = manifestCodec.encode(
                 RuleProjectManifest(
                     manifest.containers.filterNot {
@@ -406,6 +413,7 @@ class RuleSyncPlanningService(
                     desiredContainerHash = desiredAgentsHash,
                     manifestHash = currentManifestHash,
                     desiredManifestHash = encodedManifest.contentHash,
+                    auxiliaryContainerDiff = agentsDiff,
                     warnings = operation.warnings + listOfNotNull(extraWarnings[operation.subscriptionId]),
                 )
             }

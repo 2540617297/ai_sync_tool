@@ -282,7 +282,7 @@ class McpEditorModelsTest {
             command = "node",
             url = "",
             arguments = "server.js\n--stdio",
-            workingDirectory = "tools/mcp",
+            workingDirectory = "",
             rows = listOf(
                 McpEditorConfigRow(0, McpEditorConfigScope.ENVIRONMENT, "LOG_LEVEL", McpEditorValueKind.LITERAL, "debug"),
             ),
@@ -295,6 +295,43 @@ class McpEditorModelsTest {
         assertTrue(previews.getValue(ToolType.CURSOR).contains("\"mcpServers\""))
         assertTrue(previews.getValue(ToolType.CLAUDE).contains("\"type\" : \"stdio\""))
         assertTrue(previews.all { it.content.contains("LOG_LEVEL") && it.content.contains("debug") })
+    }
+
+    /**
+     * 场景：从 Cursor 导入的 STDIO Server 包含 `envFile`，用户在中央编辑器中查看或清除该路径。
+     *
+     * 预期：编辑器只读取路径字符串而不打开 dotenv 文件；Cursor 生成原样预览，Codex/Claude
+     * 明确标记需转换且不生成伪配置。用户清空字段后，新 Revision 不再携带该扩展。
+     */
+    @Test
+    fun `edits cursor envFile and suppresses incompatible target previews`() {
+        val original = emptyServer("sonarqube").copy(
+            unknownFields = mapOf("envFile" to McpRawValue.StringValue("E:\\mcp-tools\\sonarqube\\.env")),
+        )
+
+        val cursorEnvironmentFile = mcpEditorCursorEnvFile(original)
+        val previews = mcpEditorTargetPreviews(original).associateBy(McpEditorTargetPreview::tool)
+
+        assertEquals("E:\\mcp-tools\\sonarqube\\.env", cursorEnvironmentFile)
+        assertTrue(previews.getValue(ToolType.CURSOR).compatibilityIssues.isEmpty())
+        assertTrue(previews.getValue(ToolType.CURSOR).content.contains("\"envFile\""))
+        assertTrue(previews.getValue(ToolType.CODEX).content.isEmpty())
+        assertTrue(previews.getValue(ToolType.CODEX).compatibilityIssues.any { it.contains("envFile") })
+        assertTrue(previews.getValue(ToolType.CLAUDE).content.isEmpty())
+        assertTrue(previews.getValue(ToolType.CLAUDE).compatibilityIssues.any { it.contains("envFile") })
+
+        val cleared = buildEditedMcpServer(
+            original = original,
+            rawName = original.name,
+            transport = original.transport,
+            command = original.command.orEmpty(),
+            url = "",
+            arguments = "",
+            workingDirectory = "",
+            cursorEnvironmentFile = "",
+            rows = emptyList(),
+        )
+        assertTrue("envFile" !in cleared.unknownFields)
     }
 
     /**

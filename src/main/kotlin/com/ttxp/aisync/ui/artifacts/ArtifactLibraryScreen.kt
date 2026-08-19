@@ -95,6 +95,8 @@ import com.ttxp.aisync.domain.ArtifactType
 import com.ttxp.aisync.domain.CentralArtifact
 import com.ttxp.aisync.domain.CentralSkillEditDraft
 import com.ttxp.aisync.domain.McpSourceFilePreview
+import com.ttxp.aisync.domain.McpEnvFileImportPlan
+import com.ttxp.aisync.domain.McpEnvFileValueChoice
 import com.ttxp.aisync.domain.RevisionStatus
 import com.ttxp.aisync.domain.SkillComparisonGroup
 import com.ttxp.aisync.domain.SkillComparisonState
@@ -519,6 +521,13 @@ internal fun mcpDiscoveryQueryForNavigation(request: ArtifactLibraryNavigationRe
  * 三个面板（同名分组 → 项目副本 → 中央制品库）从左到右依次“下钻”，每一层的选中状态
  * 都会驱动下一层展示的数据，这也是声明式 UI 中常见的“状态自顶向下传递”写法。
  */
+/** 用户级 MCP 导入在 envFile 决策窗口期间保留的已校验来源和短生命周期值计划。 */
+private data class PendingUserMcpEnvImport(
+    val source: UserConfigurationArtifact,
+    val userHome: Path,
+    val plan: McpEnvFileImportPlan,
+)
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun ArtifactLibraryScreen(
@@ -629,6 +638,10 @@ fun ArtifactLibraryScreen(
     // 用户级中央对比仅保存应用服务生成的脱敏字段摘要；关闭窗口后立即释放。
     var userMcpCentralComparison by remember { mutableStateOf<McpCentralComparisonPresentation?>(null) }
     var userMcpSourceActionMessage by remember { mutableStateOf<String?>(null) }
+    // 用户级发现二级窗口使用独立错误状态，避免 envFile 读取、注册表补偿或来源操作失败落到被遮挡的主页面。
+    var userMcpSourceErrorMessage by remember { mutableStateOf<String?>(null) }
+    // 用户级 Cursor envFile 的实际值只在这个短生命周期计划中存在；取消或确认后立即释放。
+    var pendingUserMcpEnvImport by remember { mutableStateOf<PendingUserMcpEnvImport?>(null) }
     // 用户级 Rule 正文与中央对比只在显式窗口存活；关闭后释放，不进入扫描快照或 SQLite。
     var userRuleSourcePreview by remember { mutableStateOf<RuleSourceFilePreview?>(null) }
     var userRuleCentralComparison by remember { mutableStateOf<RuleCentralComparison?>(null) }
@@ -698,7 +711,10 @@ fun ArtifactLibraryScreen(
      * 页面激活时已经扫描过一次，因此普通打开立即使用同一快照；窗口中的“重新扫描”才执行额外 IO。
      */
     fun openUserDiscovery(type: ArtifactType) {
-        if (type == ArtifactType.MCP || type == ArtifactType.RULE) userMcpSourceActionMessage = null
+        if (type == ArtifactType.MCP || type == ArtifactType.RULE) {
+            userMcpSourceActionMessage = null
+            userMcpSourceErrorMessage = null
+        }
         visibleUserDiscoveryType = type
     }
 
@@ -707,9 +723,9 @@ fun ArtifactLibraryScreen(
         if (userEnvironmentRefreshing) return
         coroutineScope.launch {
             userEnvironmentRefreshing = true
-            errorMessage = null
+            userMcpSourceErrorMessage = null
             runCatching { reloadUserEnvironment() }
-                .onFailure { error -> errorMessage = error.message ?: "扫描用户级配置失败。" }
+                .onFailure { error -> userMcpSourceErrorMessage = error.message ?: "扫描用户级配置失败。" }
             userEnvironmentRefreshing = false
         }
     }
@@ -867,25 +883,25 @@ fun ArtifactLibraryScreen(
      * 应用服务会重新解析当前共享文件并只保存目标 Server。环境变量引用只保存变量名，
      * 实际值始终由 Codex、Cursor 或 Claude 进程的运行环境提供，应用不会读取并另行托管。
      */
-    fun importUserMcp(source: UserConfigurationArtifact) {
-        val userHome = userEnvironmentSnapshot?.userHome
-        if (userHome == null) {
-            errorMessage = "用户环境快照尚未加载，请先重新扫描。"
-            return
-        }
+    fun performUserMcpImport(
+        source: UserConfigurationArtifact,
+        userHome: Path,
+        envFileChoices: Map<String, McpEnvFileValueChoice> = emptyMap(),
+    ) {
         coroutineScope.launch {
             isBusy = true
-            errorMessage = null
+            userMcpSourceActionMessage = null
+            userMcpSourceErrorMessage = null
             try {
                 runCatching {
                     withContext(Dispatchers.IO) {
-                        service.importUserMcp(source, userHome)
+                        service.importUserMcp(source, userHome, envFileChoices)
                     }
                 }.onSuccess { result ->
                     reload(result.artifact.id)
                     reloadMcpUserSyncStates()
                     mcpLibraryRefreshRevision += 1
-                    statusMessage = when (result.change) {
+                    val message = when (result.change) {
                         ArtifactImportChange.CREATED_REVISION ->
                             "${result.artifact.name} 已从用户级 MCP 导入为 r${result.revision.catalogRevision} 并激活。"
                         ArtifactImportChange.REACTIVATED_REVISION ->
@@ -893,8 +909,11 @@ fun ArtifactLibraryScreen(
                         ArtifactImportChange.NO_CHANGE ->
                             "${result.artifact.name} 与中央生效 Revision 一致，无需新增版本。"
                     }
+                    statusMessage = message
+                    userMcpSourceActionMessage = message
                 }.onFailure { error ->
-                    errorMessage = error.message ?: "导入用户级 MCP 失败。"
+                    // 包括环境变量补偿失败在内的异常必须留在用户级发现窗口，不能落到主应用背后。
+                    userMcpSourceErrorMessage = error.message ?: "导入用户级 MCP 失败。"
                 }
             } finally {
                 isBusy = false
@@ -902,23 +921,47 @@ fun ArtifactLibraryScreen(
         }
     }
 
-    /** 打开用户级 MCP 标准配置所在文件夹；应用服务会重新校验用户目录边界和工具入口。 */
-    fun openUserMcpSourceFolder(source: UserConfigurationArtifact) {
+    /** 用户级导入先读取 dotenv 交互计划，确认前不改中央库或 Windows 用户变量。 */
+    fun importUserMcp(source: UserConfigurationArtifact) {
         val userHome = userEnvironmentSnapshot?.userHome
         if (userHome == null) {
-            userMcpSourceActionMessage = "用户环境快照尚未加载，请先重新扫描。"
+            userMcpSourceErrorMessage = "用户环境快照尚未加载，请先重新扫描。"
             return
         }
         coroutineScope.launch {
             isBusy = true
-            errorMessage = null
             userMcpSourceActionMessage = null
+            userMcpSourceErrorMessage = null
+            runCatching {
+                withContext(Dispatchers.IO) { service.prepareUserMcpEnvFileImport(source, userHome) }
+            }.onSuccess { plan ->
+                if (plan != null && plan.variables.isNotEmpty()) {
+                    pendingUserMcpEnvImport = PendingUserMcpEnvImport(source, userHome, plan)
+                } else {
+                    performUserMcpImport(source, userHome)
+                }
+            }.onFailure { error -> userMcpSourceErrorMessage = error.message ?: "读取 Cursor envFile 失败。" }
+            isBusy = false
+        }
+    }
+
+    /** 打开用户级 MCP 标准配置所在文件夹；应用服务会重新校验用户目录边界和工具入口。 */
+    fun openUserMcpSourceFolder(source: UserConfigurationArtifact) {
+        val userHome = userEnvironmentSnapshot?.userHome
+        if (userHome == null) {
+            userMcpSourceErrorMessage = "用户环境快照尚未加载，请先重新扫描。"
+            return
+        }
+        coroutineScope.launch {
+            isBusy = true
+            userMcpSourceActionMessage = null
+            userMcpSourceErrorMessage = null
             runCatching {
                 withContext(Dispatchers.IO) { service.openUserMcpSourceFolder(source, userHome) }
             }.onSuccess { opened ->
                 userMcpSourceActionMessage = "已打开 MCP 来源文件夹：$opened"
             }.onFailure { error ->
-                userMcpSourceActionMessage = error.message ?: "打开用户级 MCP 来源文件夹失败。"
+                userMcpSourceErrorMessage = error.message ?: "打开用户级 MCP 来源文件夹失败。"
             }
             isBusy = false
         }
@@ -928,19 +971,19 @@ fun ArtifactLibraryScreen(
     fun viewUserMcpSource(source: UserConfigurationArtifact) {
         val userHome = userEnvironmentSnapshot?.userHome
         if (userHome == null) {
-            userMcpSourceActionMessage = "用户环境快照尚未加载，请先重新扫描。"
+            userMcpSourceErrorMessage = "用户环境快照尚未加载，请先重新扫描。"
             return
         }
         coroutineScope.launch {
             isBusy = true
-            errorMessage = null
             userMcpSourceActionMessage = null
+            userMcpSourceErrorMessage = null
             runCatching {
                 withContext(Dispatchers.IO) { service.loadUserMcpSourcePreview(source, userHome) }
             }.onSuccess { preview ->
                 userMcpSourcePreview = preview
             }.onFailure { error ->
-                userMcpSourceActionMessage = error.message ?: "读取用户级 MCP 来源失败。"
+                userMcpSourceErrorMessage = error.message ?: "读取用户级 MCP 来源失败。"
             }
             isBusy = false
         }
@@ -955,13 +998,13 @@ fun ArtifactLibraryScreen(
     fun compareUserMcpSourceWithCentral(source: UserConfigurationArtifact) {
         val userHome = userEnvironmentSnapshot?.userHome
         if (userHome == null) {
-            userMcpSourceActionMessage = "用户环境快照尚未加载，请先重新扫描。"
+            userMcpSourceErrorMessage = "用户环境快照尚未加载，请先重新扫描。"
             return
         }
         coroutineScope.launch {
             isBusy = true
-            errorMessage = null
             userMcpSourceActionMessage = null
+            userMcpSourceErrorMessage = null
             runCatching {
                 withContext(Dispatchers.IO) { service.compareUserMcpWithCentral(source, userHome) }
             }.onSuccess { comparison ->
@@ -975,7 +1018,7 @@ fun ArtifactLibraryScreen(
                     centralCanonicalText = comparison.centralCanonicalText,
                 )
             }.onFailure { error ->
-                userMcpSourceActionMessage = error.message ?: "对比用户级 MCP 与中央制品库失败。"
+                userMcpSourceErrorMessage = error.message ?: "对比用户级 MCP 与中央制品库失败。"
             }
             isBusy = false
         }
@@ -985,15 +1028,16 @@ fun ArtifactLibraryScreen(
     fun openUserRuleSourceFolder(source: UserConfigurationArtifact) {
         val userHome = userEnvironmentSnapshot?.userHome
         if (userHome == null) {
-            userMcpSourceActionMessage = "用户环境快照尚未加载，请先重新扫描。"
+            userMcpSourceErrorMessage = "用户环境快照尚未加载，请先重新扫描。"
             return
         }
         coroutineScope.launch {
             isBusy = true
             userMcpSourceActionMessage = null
+            userMcpSourceErrorMessage = null
             runCatching { withContext(Dispatchers.IO) { service.openUserRuleSourceFolder(source, userHome) } }
                 .onSuccess { path -> userMcpSourceActionMessage = "已打开 Rule 来源文件夹：$path" }
-                .onFailure { error -> userMcpSourceActionMessage = error.message ?: "打开用户级 Rule 文件夹失败。" }
+                .onFailure { error -> userMcpSourceErrorMessage = error.message ?: "打开用户级 Rule 文件夹失败。" }
             isBusy = false
         }
     }
@@ -1002,15 +1046,16 @@ fun ArtifactLibraryScreen(
     fun viewUserRuleSource(source: UserConfigurationArtifact) {
         val userHome = userEnvironmentSnapshot?.userHome
         if (userHome == null) {
-            userMcpSourceActionMessage = "用户环境快照尚未加载，请先重新扫描。"
+            userMcpSourceErrorMessage = "用户环境快照尚未加载，请先重新扫描。"
             return
         }
         coroutineScope.launch {
             isBusy = true
             userMcpSourceActionMessage = null
+            userMcpSourceErrorMessage = null
             runCatching { withContext(Dispatchers.IO) { service.loadUserRuleSourcePreview(source, userHome) } }
                 .onSuccess { preview -> userRuleSourcePreview = preview }
-                .onFailure { error -> userMcpSourceActionMessage = error.message ?: "读取用户级 Rule 失败。" }
+                .onFailure { error -> userMcpSourceErrorMessage = error.message ?: "读取用户级 Rule 失败。" }
             isBusy = false
         }
     }
@@ -1019,15 +1064,16 @@ fun ArtifactLibraryScreen(
     fun compareUserRuleSourceWithCentral(source: UserConfigurationArtifact) {
         val userHome = userEnvironmentSnapshot?.userHome
         if (userHome == null) {
-            userMcpSourceActionMessage = "用户环境快照尚未加载，请先重新扫描。"
+            userMcpSourceErrorMessage = "用户环境快照尚未加载，请先重新扫描。"
             return
         }
         coroutineScope.launch {
             isBusy = true
             userMcpSourceActionMessage = null
+            userMcpSourceErrorMessage = null
             runCatching { withContext(Dispatchers.IO) { service.compareUserRuleWithCentral(source, userHome) } }
                 .onSuccess { comparison -> userRuleCentralComparison = comparison }
-                .onFailure { error -> userMcpSourceActionMessage = error.message ?: "对比用户级 Rule 与中央制品库失败。" }
+                .onFailure { error -> userMcpSourceErrorMessage = error.message ?: "对比用户级 Rule 与中央制品库失败。" }
             isBusy = false
         }
     }
@@ -1992,6 +2038,8 @@ fun ArtifactLibraryScreen(
             isRefreshing = userEnvironmentRefreshing,
             isImporting = isBusy,
             sourceActionMessage = userMcpSourceActionMessage,
+            sourceErrorMessage = userMcpSourceErrorMessage,
+            pendingMcpEnvFilePlan = pendingUserMcpEnvImport?.plan,
             mcpUserSyncStatesByNormalizedName = mcpUserSyncStatesByNormalizedName,
             onRefresh = ::refreshUserEnvironment,
             onImportMcp = if (type == ArtifactType.MCP) ::importUserMcp else null,
@@ -2010,7 +2058,18 @@ fun ArtifactLibraryScreen(
                 ArtifactType.RULE -> ::compareUserRuleSourceWithCentral
                 ArtifactType.SKILL -> null
             },
-            onDismiss = { visibleUserDiscoveryType = null },
+            onDismissEnvFileImport = { pendingUserMcpEnvImport = null },
+            onConfirmEnvFileImport = { choices ->
+                pendingUserMcpEnvImport?.let { pending ->
+                    pendingUserMcpEnvImport = null
+                    performUserMcpImport(pending.source, pending.userHome, choices)
+                }
+            },
+            onDismiss = {
+                visibleUserDiscoveryType = null
+                pendingUserMcpEnvImport = null
+                userMcpSourceErrorMessage = null
+            },
         )
     }
 

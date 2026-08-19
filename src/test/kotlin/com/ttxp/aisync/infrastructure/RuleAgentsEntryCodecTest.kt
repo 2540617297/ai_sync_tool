@@ -117,4 +117,30 @@ class RuleAgentsEntryCodecTest {
         assertEquals(RuleAgentsMutationType.APPEND, appended.type)
         assertTrue(appended.desiredText.contains("# 新标题"))
     }
+
+    /**
+     * 验证目标：manifest 中的入口 Hash 与中央未变时，现场 ref 仍必须被复核。
+     * 场景：用户分别只删除标准链接行、或删除整个生成入口；其他项目说明保持不变。
+     * 预期：前者原位补回 ref 而不复制标题，后者重新追加完整入口。
+     */
+    @Test
+    fun `restores unchanged manifest managed entry when reference is removed`() {
+        val desired = codec.encode("数据库规范", "修改迁移脚本时适用。", ".codex/guidance/database.md")
+        val referenceLine = "- [${desired.referencePath}](${desired.referencePath})\n"
+        val withoutReference = "# 项目\n\n" + desired.markdown.removeSuffix(referenceLine)
+
+        val repairedLine = codec.planMutation(withoutReference, desired, desired)
+        assertEquals(RuleAgentsMutationType.REPLACE, repairedLine.type)
+        assertEquals(2, Regex(Regex.escape(desired.referencePath)).findAll(repairedLine.desiredText).count())
+        assertEquals(1, repairedLine.desiredText.lineSequence().count { it == "# 数据库规范" })
+
+        val repairedCrLf = codec.planMutation(withoutReference.replace("\n", "\r\n"), desired, desired)
+        assertEquals(RuleAgentsMutationType.REPLACE, repairedCrLf.type)
+        assertTrue(repairedCrLf.desiredText.contains("[${desired.referencePath}](${desired.referencePath})\r\n"))
+
+        val restoredEntry = codec.planMutation("# 项目\n\n保留人工说明。\n", desired, desired)
+        assertEquals(RuleAgentsMutationType.APPEND, restoredEntry.type)
+        assertTrue(restoredEntry.desiredText.startsWith("# 项目\n\n保留人工说明。\n"))
+        assertTrue(restoredEntry.desiredText.contains(desired.markdown))
+    }
 }

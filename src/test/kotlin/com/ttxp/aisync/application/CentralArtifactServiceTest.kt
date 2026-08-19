@@ -5,6 +5,7 @@ import com.ttxp.aisync.domain.ArtifactType
 import com.ttxp.aisync.domain.DiscoveredRuleLibraryState
 import com.ttxp.aisync.domain.DiscoveredMcpLibraryState
 import com.ttxp.aisync.domain.McpConfigValue
+import com.ttxp.aisync.domain.McpEnvFileValueChoice
 import com.ttxp.aisync.domain.McpServerDefinition
 import com.ttxp.aisync.domain.McpTransport
 import com.ttxp.aisync.domain.ManagedRuleDraft
@@ -19,6 +20,7 @@ import com.ttxp.aisync.domain.UserConfigurationArtifact
 import com.ttxp.aisync.infrastructure.CentralRegistryStorage
 import com.ttxp.aisync.infrastructure.FileHasher
 import com.ttxp.aisync.infrastructure.LocalFolderOpener
+import com.ttxp.aisync.infrastructure.UserEnvironmentVariableStore
 import com.ttxp.aisync.infrastructure.RuleTargetFormatRenderer
 import com.ttxp.aisync.infrastructure.database.SqliteCentralArtifactRepository
 import com.ttxp.aisync.infrastructure.database.SqliteDatabase
@@ -657,6 +659,10 @@ class CentralArtifactServiceTest {
                 localFolderOpener = LocalFolderOpener(openedFolders::add),
             )
 
+            assertTrue(
+                centralService.inspectMcpProjectScanCacheChanges().isEmpty(),
+                "刚完成项目扫描时 MCP 配置 Hash 不应被误报为变化",
+            )
             val occurrence = centralService.listMcpServerOccurrences().single()
             val projectPreview = centralService.loadProjectMcpSourcePreview(occurrence)
             assertEquals("database", projectPreview.serverName)
@@ -691,6 +697,9 @@ class CentralArtifactServiceTest {
                 mcpFile,
                 """{"mcpServers":{"database":{"command":"db-mcp","env":{"MODE":"readonly","API_TOKEN":"second-secret"}}}}""",
             )
+            val detectedChanges = centralService.inspectMcpProjectScanCacheChanges().single()
+            assertEquals(registered.id, detectedChanges.projectId)
+            assertEquals(listOf(mcpFile.toAbsolutePath().normalize()), detectedChanges.changedPaths)
             assertFailsWith<IllegalStateException> { centralService.importLocalMcpServer(occurrence) }
             val staleComparison = assertFailsWith<ProjectScanCacheStaleException> {
                 centralService.compareProjectMcpWithCentral(occurrence, imported.artifact.id)
@@ -700,6 +709,10 @@ class CentralArtifactServiceTest {
             assertTrue(staleComparison.message.orEmpty().contains("刷新扫描缓存"))
 
             projectService.refreshProject(registered.id)
+            assertTrue(
+                centralService.inspectMcpProjectScanCacheChanges().isEmpty(),
+                "用户确认刷新项目后，新 Hash 应成为可信扫描缓存",
+            )
             val refreshedOccurrence = centralService.listMcpServerOccurrences().single()
             val comparison = centralService.compareProjectMcpWithCentral(refreshedOccurrence, imported.artifact.id)
             val differences = comparison.differences
@@ -942,6 +955,182 @@ class CentralArtifactServiceTest {
             val github = items.single { it.artifact.name == "github" }
             assertTrue(github.secretRefKeys.isEmpty())
             assertTrue(Files.readString(github.activeRevision!!.storagePath.resolve("mcp.json")).contains("actual-token"))
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：Cursor 文件通过 envFile 同时提供普通路径、疑似 Token 和一个不需要的键。
+     * 预期：未作完整选择时拒绝导入；确认后普通路径可作为 Literal，Token 可写用户变量并保存引用，
+     * 忽略项不进入 environment，但原始 envFile 路径保留在中央快照供编辑器展示。所有选择均由用户
+     * 决定，疑似密钥名称不构成硬限制。
+     */
+    @Test
+    fun `imports envFile strictly according to explicit per-variable choices`() {
+        val temp = Files.createTempDirectory("ai-sync-mcp-env-choice-test")
+        try {
+            val source = temp.resolve("mcp.json")
+            Files.writeString(
+                source,
+                """{"mcpServers":{"sonar":{"command":"java","envFile":".env"}}}""",
+            )
+            Files.writeString(
+                temp.resolve(".env"),
+                "STORAGE_PATH=E:\\mcp-storage\nSONAR_TOKEN=real-token\nIGNORED_VALUE=drop-me",
+            )
+            val userValues = mutableMapOf("SONAR_TOKEN" to "old-token")
+            var publishCount = 0
+            val service = CentralArtifactService(
+                repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
+                storage = CentralRegistryStorage(temp.resolve("registry")),
+                userEnvironmentVariableStore = object : UserEnvironmentVariableStore {
+                    override fun read(name: String): String? = userValues[name]
+                    override fun write(name: String, value: String) { userValues[name] = value }
+                    override fun remove(name: String) { userValues.remove(name) }
+                    override fun publishChanges() { publishCount++ }
+                },
+            )
+            val candidate = service.prepareMcpFileImport(source).single()
+            val plan = requireNotNull(candidate.envFilePlan)
+            assertEquals(listOf("STORAGE_PATH", "SONAR_TOKEN", "IGNORED_VALUE"), plan.variables.map { it.name })
+            assertFailsWith<IllegalArgumentException> { service.importMcpFileCandidate(candidate) }
+
+            val imported = service.importMcpFileCandidate(
+                candidate,
+                mapOf(
+                    "STORAGE_PATH" to McpEnvFileValueChoice.LITERAL,
+                    "SONAR_TOKEN" to McpEnvFileValueChoice.USER_ENVIRONMENT,
+                    "IGNORED_VALUE" to McpEnvFileValueChoice.IGNORE,
+                ),
+            )
+
+            assertEquals("real-token", userValues["SONAR_TOKEN"])
+            assertEquals(1, publishCount, "一批用户环境变量写入成功后应只广播一次，避免逐键阻塞 UI")
+            val server = requireNotNull(service.listManagedMcps().single().server)
+            assertEquals(McpConfigValue.Literal("E:\\mcp-storage"), server.environment["STORAGE_PATH"])
+            assertEquals("SONAR_TOKEN", (server.environment["SONAR_TOKEN"] as McpConfigValue.Secret).reference.sourceKey)
+            assertFalse("IGNORED_VALUE" in server.environment)
+            assertEquals(com.ttxp.aisync.domain.McpRawValue.StringValue(".env"), server.unknownFields["envFile"])
+            assertFalse(Files.readString(imported.revision.storagePath.resolve("mcp.json")).contains("real-token"))
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：写入第二个用户环境变量失败，随后恢复第一个变量时注册表补偿也失败。
+     * 预期：导入不能吞掉恢复错误或声称已经恢复；异常只列出需要人工核对的变量名，不得包含 dotenv
+     * 实际值。中央库仍保持为空，避免环境变量与中央 SecretRef 形成无证据的半完成状态。
+     */
+    @Test
+    fun `reports manual recovery when user environment compensation fails`() {
+        val temp = Files.createTempDirectory("ai-sync-mcp-env-recovery-failure-test")
+        try {
+            val source = temp.resolve("mcp.json")
+            Files.writeString(source, """{"mcpServers":{"sonar":{"command":"java","envFile":".env"}}}""")
+            Files.writeString(temp.resolve(".env"), "FIRST_TOKEN=first-secret\nSECOND_TOKEN=second-secret")
+            val persistedValues = mutableMapOf<String, String>()
+            val service = CentralArtifactService(
+                repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
+                storage = CentralRegistryStorage(temp.resolve("registry")),
+                userEnvironmentVariableStore = object : UserEnvironmentVariableStore {
+                    override fun read(name: String): String? = null
+
+                    override fun write(name: String, value: String) {
+                        if (name == "SECOND_TOKEN") error("模拟第二个变量写入失败")
+                        persistedValues[name] = value
+                    }
+
+                    override fun remove(name: String) {
+                        if (name == "FIRST_TOKEN") error("模拟第一个变量补偿失败")
+                        persistedValues.remove(name)
+                    }
+                },
+            )
+            val candidate = service.prepareMcpFileImport(source).single()
+
+            val error = assertFailsWith<IllegalStateException> {
+                service.importMcpFileCandidate(
+                    candidate,
+                    mapOf(
+                        "FIRST_TOKEN" to McpEnvFileValueChoice.USER_ENVIRONMENT,
+                        "SECOND_TOKEN" to McpEnvFileValueChoice.USER_ENVIRONMENT,
+                    ),
+                )
+            }
+
+            assertTrue(error.message.orEmpty().contains("人工核对"))
+            assertTrue(error.message.orEmpty().contains("FIRST_TOKEN"))
+            assertTrue(error.message.orEmpty().contains("SECOND_TOKEN"))
+            assertFalse(error.message.orEmpty().contains("first-secret"))
+            assertFalse(error.message.orEmpty().contains("second-secret"))
+            assertEquals("first-secret", persistedValues["FIRST_TOKEN"], "补偿失败现场应由错误明确交给人工处理")
+            assertTrue(service.listManagedMcps().isEmpty())
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：项目 Cursor MCP 的 envFile 分别按 Literal、用户环境变量和忽略导入。
+     * 预期：导入后项目发现和只读中央对比都识别为等价；dotenv 中已导入的 Literal 随后变化时，
+     * 即使 mcp.json 本身未变化，也必须重新显示“内容不同”，不能永久掩盖真实配置漂移。
+     */
+    @Test
+    fun `treats current envFile import choices as equivalent in project discovery`() {
+        val temp = Files.createTempDirectory("ai-sync-project-env-file-equivalence-test")
+        try {
+            val workspace = Files.createDirectories(temp.resolve("workspace"))
+            val projectRoot = Files.createDirectories(workspace.resolve("sonar-service"))
+            Files.writeString(projectRoot.resolve("pom.xml"), "<project />")
+            val mcpFile = Files.createDirectories(projectRoot.resolve(".cursor")).resolve("mcp.json")
+            Files.writeString(
+                mcpFile,
+                """{"mcpServers":{"sonar":{"command":"java","envFile":".env"}}}""",
+            )
+            val envFile = projectRoot.resolve(".env")
+            Files.writeString(envFile, "STORAGE_PATH=E:\\storage\nSONAR_TOKEN=token-one\nIGNORED_VALUE=keep-in-file")
+            val userValues = mutableMapOf<String, String>()
+            val database = SqliteDatabase(temp.resolve("data/sync.db"))
+            ProjectWorkspaceService(SqliteProjectRepository(database))
+                .registerWorkspace(workspace, refreshAfterRegistration = true)
+            val service = CentralArtifactService(
+                repository = SqliteCentralArtifactRepository(database),
+                storage = CentralRegistryStorage(temp.resolve("registry")),
+                userEnvironmentVariableStore = object : UserEnvironmentVariableStore {
+                    override fun read(name: String): String? = userValues[name]
+                    override fun write(name: String, value: String) { userValues[name] = value }
+                    override fun remove(name: String) { userValues.remove(name) }
+                },
+            )
+            val occurrence = service.listMcpServerOccurrences().single()
+            val imported = service.importLocalMcpServer(
+                occurrence,
+                mapOf(
+                    "STORAGE_PATH" to McpEnvFileValueChoice.LITERAL,
+                    "SONAR_TOKEN" to McpEnvFileValueChoice.USER_ENVIRONMENT,
+                    "IGNORED_VALUE" to McpEnvFileValueChoice.IGNORE,
+                ),
+            )
+
+            assertEquals(DiscoveredMcpLibraryState.SAME_AS_CENTRAL, service.listDiscoveredMcpGroups().single().state)
+            assertTrue(service.compareProjectMcpWithCentral(occurrence, imported.artifact.id).differences.isEmpty())
+            assertEquals("token-one", userValues["SONAR_TOKEN"])
+            assertEquals(
+                com.ttxp.aisync.domain.McpRawValue.StringValue(".env"),
+                requireNotNull(service.listManagedMcps().single().server).unknownFields["envFile"],
+            )
+
+            Files.writeString(envFile, "STORAGE_PATH=E:\\changed\nSONAR_TOKEN=token-one\nIGNORED_VALUE=keep-in-file")
+            assertEquals(
+                DiscoveredMcpLibraryState.DIFFERENT_FROM_CENTRAL,
+                service.listDiscoveredMcpGroups().single().state,
+            )
+            assertEquals(
+                listOf("environment.STORAGE_PATH"),
+                service.compareProjectMcpWithCentral(occurrence, imported.artifact.id).differences.map { it.fieldPath },
+            )
         } finally {
             temp.toFile().deleteRecursively()
         }

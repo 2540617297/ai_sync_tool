@@ -11,8 +11,9 @@ import java.security.MessageDigest
  * 生成并识别 Codex `AGENTS.md` 中的模块化 Rule 辅助入口。
  *
  * 入口没有隐藏的逐 Rule 所有权标记；本编解码器只提供确定性文本、逻辑 Hash 和保守发现。调用方只能
- * 在旧完整文本唯一命中时自动替换。旧文本缺失或重复代表用户可能已经修改现场，普通同步不得猜测
- * 覆盖。具体 Guidance 文件 Hash 才是 Rule 同步状态证据，本类返回的 Hash 不参与三方内容状态判断。
+ * 在旧完整文本唯一命中时自动替换。例外是 manifest 已证明中央路由身份未变，但现场丢失了该 ref：
+ * 此时可以只补回已订阅的确定性入口。具体 Guidance 文件 Hash 才是 Rule 同步状态证据，本类返回的 Hash 不参与
+ * 三方内容状态判断。
  */
 class RuleAgentsEntryCodec(
     private val objectMapper: ObjectMapper = ObjectMapper().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS),
@@ -92,7 +93,8 @@ class RuleAgentsEntryCodec(
      * @param agentsText 当前完整 AGENTS 文本；文件不存在时传空字符串。
      * @param previous manifest 对应的旧路由快照；manifest 缺失时为 null。
      * @param desired 当前中央 Revision 生成的期望入口。
-     * @return 保守变化：旧完整条目唯一命中才替换；无历史时只有三类发现均缺失才追加。
+     * @return 保守变化：旧完整条目唯一命中才替换；中央路由身份未变时会校验现场 ref 并补回；
+     * 无历史时只有三类发现均缺失才追加。
      */
     fun planMutation(
         agentsText: String,
@@ -100,7 +102,7 @@ class RuleAgentsEntryCodec(
         desired: EncodedRuleAgentsEntry,
     ): PlannedRuleAgentsMutation {
         if (previous?.contentHash == desired.contentHash) {
-            return PlannedRuleAgentsMutation(RuleAgentsMutationType.NO_CHANGE, agentsText)
+            return planUnchangedManagedEntry(agentsText, desired)
         }
         if (previous != null) {
             val offsets = exactOffsets(agentsText, previous.markdown)
@@ -136,6 +138,84 @@ class RuleAgentsEntryCodec(
         return PlannedRuleAgentsMutation(
             RuleAgentsMutationType.APPEND,
             agentsText + separator + desired.markdown,
+        )
+    }
+
+    /**
+     * 当 manifest 中的入口 Hash 与当前中央入口一致时，仍复核 `AGENTS.md` 现场。
+     *
+     * 逻辑 Hash 相同只说明中央路由字段没有改版，不能证明用户文件中的 Markdown ref 仍存在。
+     * 若用户只删除了标准链接行，使用唯一的标题/概要前缀原位补齐，避免复制标题；若整个入口
+     * 都被删除，则在保留其他项目说明的前提下重新追加。同一 ref 仍以其它文本形式存在或前缀重复时，
+     * 不猜测用户意图，继续保留人工现场。
+     */
+    private fun planUnchangedManagedEntry(
+        agentsText: String,
+        desired: EncodedRuleAgentsEntry,
+    ): PlannedRuleAgentsMutation {
+        val exact = listOf(
+            desired.markdown,
+            desired.markdown.replace("\n", "\r\n"),
+        ).distinct().flatMap { markdown -> exactOffsets(agentsText, markdown) }
+        if (exact.size == 1) {
+            return PlannedRuleAgentsMutation(RuleAgentsMutationType.NO_CHANGE, agentsText)
+        }
+        if (exact.size > 1) {
+            return PlannedRuleAgentsMutation(
+                RuleAgentsMutationType.PRESERVE_MANUAL,
+                agentsText,
+                "AGENTS 中存在多份同一受管入口，普通同步拒绝猜测删改。",
+            )
+        }
+
+        // 完整标准条目不存在但 ref 路径仍存在时，说明用户可能只改写了展示文本；
+        // 先保留该人工入口，不让后续的标题/概要前缀修复又追加一条相同 ref。
+        if (agentsText.contains(desired.referencePath)) {
+            return PlannedRuleAgentsMutation(
+                RuleAgentsMutationType.PRESERVE_MANUAL,
+                agentsText,
+                "AGENTS 中仍存在同一 ref 的人工入口，普通同步不重复追加。",
+            )
+        }
+
+        val referenceLine = "- [${desired.referencePath}](${desired.referencePath})\n"
+        val entryPrefix = desired.markdown.removeSuffix(referenceLine)
+        // Windows 编辑器可能在用户删除 ref 时把整份 AGENTS 改为 CRLF；匹配时同时接受两种换行，
+        // 但修复内容继续沿用命中现场的换行风格，避免一次 ref 修复改动无关字节。
+        val prefixMatches = listOf(
+            entryPrefix to desired.markdown,
+            entryPrefix.replace("\n", "\r\n") to desired.markdown.replace("\n", "\r\n"),
+        ).distinctBy { it.first }.flatMap { (prefix, replacement) ->
+            exactOffsets(agentsText, prefix).map { offset -> Triple(offset, prefix, replacement) }
+        }
+        if (entryPrefix != desired.markdown && prefixMatches.size == 1) {
+            val (offset, matchedPrefix, replacement) = prefixMatches.single()
+            return PlannedRuleAgentsMutation(
+                RuleAgentsMutationType.REPLACE,
+                agentsText.replaceRange(offset, offset + matchedPrefix.length, replacement),
+                "检测到已订阅的 AGENTS Rule 引用行缺失，本次同步将原位补齐。",
+            )
+        }
+
+        if (discover(agentsText, desired) != RuleAgentsEntryDiscovery.MISSING) {
+            return PlannedRuleAgentsMutation(
+                RuleAgentsMutationType.PRESERVE_MANUAL,
+                agentsText,
+                "AGENTS 中仍存在同一 ref 或无法唯一定位的入口，普通同步保留人工现场。",
+            )
+        }
+
+        val lineBreak = if ("\r\n" in agentsText) "\r\n" else "\n"
+        val separator = when {
+            agentsText.isEmpty() -> ""
+            agentsText.endsWith(lineBreak + lineBreak) -> ""
+            agentsText.endsWith(lineBreak) -> lineBreak
+            else -> lineBreak + lineBreak
+        }
+        return PlannedRuleAgentsMutation(
+            RuleAgentsMutationType.APPEND,
+            agentsText + separator + desired.markdown.replace("\n", lineBreak),
+            "检测到已订阅的 AGENTS Rule 引用整体缺失，本次同步将重新补齐。",
         )
     }
 

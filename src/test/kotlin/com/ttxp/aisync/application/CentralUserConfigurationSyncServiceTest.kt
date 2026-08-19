@@ -4,6 +4,7 @@ import com.ttxp.aisync.domain.ArtifactType
 import com.ttxp.aisync.domain.CodexSkillDirectory
 import com.ttxp.aisync.domain.CursorSkillDirectory
 import com.ttxp.aisync.domain.FileChangeType
+import com.ttxp.aisync.domain.McpEnvFileValueChoice
 import com.ttxp.aisync.domain.SkillVariantFileChangeType
 import com.ttxp.aisync.domain.SyncOperationType
 import com.ttxp.aisync.domain.SyncState
@@ -184,7 +185,11 @@ class CentralUserConfigurationSyncServiceTest {
                 repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
                 storage = CentralRegistryStorage(temp.resolve("registry")),
             )
-            val imported = central.importMcpFileCandidate(central.prepareMcpFileImport(importFile).single())
+            val candidate = central.prepareMcpFileImport(importFile).single()
+            val imported = central.importMcpFileCandidate(
+                candidate,
+                emptyMap(),
+            )
             val target = userHome.resolve(".cursor/mcp.json")
             Files.createDirectories(target.parent)
             Files.writeString(target, "")
@@ -277,6 +282,150 @@ class CentralUserConfigurationSyncServiceTest {
                 CentralUserMcpSyncState.DIFFERENT,
                 unreadable.statesByArtifact.getValue(imported.artifact.id)[ToolType.CODEX],
             )
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：从“用户级发现”导入 Cursor envFile，并把唯一变量选择为 Windows 用户环境变量。
+     * 预期：中央只保存同名 SecretRef；导入后的用户级状态、同步计划和显式中央对比都通过实时 dotenv
+     * 投影视为一致，因此 UI 应显示“已同步”而不是“导入更新”；从用户发现或中央库发起的双向 Diff
+     * 也必须给出相同结论。投影不得改写原 Cursor 配置或泄露值。
+     */
+    @Test
+    fun `treats user discovered cursor envFile environment choice as synchronized after import`() {
+        val temp = Files.createTempDirectory("ai-sync-user-discovery-env-file-equivalence")
+        try {
+            val userHome = Files.createDirectories(temp.resolve("user"))
+            val cursorConfig = Files.createDirectories(userHome.resolve(".cursor")).resolve("mcp.json")
+            Files.writeString(
+                cursorConfig,
+                """{"mcpServers":{"sonarqube":{"command":"java","envFile":".env"}}}""",
+            )
+            Files.writeString(userHome.resolve(".env"), "SONAR_TOKEN=must-stay-outside-central")
+            val source = UserConfigurationArtifact(
+                name = "sonarqube",
+                type = ArtifactType.MCP,
+                tools = setOf(ToolType.CURSOR),
+                path = cursorConfig,
+                contentFingerprint = null,
+                metadata = mapOf("mcp.transport" to "STDIO", "mcp.warningCount" to "0"),
+                recognitionReason = "测试用户级 Cursor envFile 来源",
+            )
+            val environmentValues = mutableMapOf<String, String>()
+            val central = CentralArtifactService(
+                repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
+                storage = CentralRegistryStorage(temp.resolve("registry")),
+                userEnvironmentVariableStore = object : com.ttxp.aisync.infrastructure.UserEnvironmentVariableStore {
+                    override fun read(name: String): String? = environmentValues[name]
+                    override fun write(name: String, value: String) { environmentValues[name] = value }
+                    override fun remove(name: String) { environmentValues.remove(name) }
+                },
+            )
+            val imported = central.importUserMcp(
+                source = source,
+                userHome = userHome,
+                envFileChoices = mapOf("SONAR_TOKEN" to McpEnvFileValueChoice.USER_ENVIRONMENT),
+            )
+            val service = CentralUserConfigurationSyncService(
+                centralArtifactService = central,
+                userHome = userHome,
+                backupsRoot = temp.resolve("backups"),
+                mcpWriter = McpSafeConfigurationWriter(backupRoot = temp.resolve("mcp-backups")),
+            )
+
+            val managed = central.listManagedMcps().single()
+            assertEquals("must-stay-outside-central", environmentValues["SONAR_TOKEN"])
+            assertTrue("envFile" !in requireNotNull(managed.server).unknownFields)
+            assertFalse(
+                Files.readString(requireNotNull(managed.activeRevision).storagePath.resolve("mcp.json"))
+                    .contains("must-stay-outside-central"),
+            )
+            assertTrue(Files.readString(cursorConfig).contains("\"envFile\":\".env\""))
+            assertEquals(
+                CentralUserMcpSyncState.SYNCED,
+                service.inspectMcpUserSyncStates().statesByArtifact.getValue(imported.artifact.id)[ToolType.CURSOR],
+            )
+            val plan = service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CURSOR)
+            assertEquals(SyncState.IN_SYNC, plan.state)
+            assertEquals(SyncOperationType.NO_CHANGE, plan.operationType)
+            assertTrue(central.compareUserMcpWithCentral(source, userHome).differences.isEmpty())
+            assertTrue(central.compareCentralMcpWithUser(imported.artifact.id, source, userHome).differences.isEmpty())
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：中央 MCP 从 Cursor 导入并携带 `envFile`，用户把变量明确选择为 Windows 用户环境变量；
+     * Codex 用户配置中仍存在一份旧式 envFile 配置，Claude 用户配置缺失。
+     *
+     * 预期：中央 Revision 已转换成三端 SecretRef，不再携带 Cursor 专属字段；三端都可同步。旧 Codex
+     * 配置与转换后中央内容有差异，可经用户明确接管后改写成 Codex 原生 env_vars。
+     */
+    @Test
+    fun `uses interactive envFile choice before comparing user targets`() {
+        val temp = Files.createTempDirectory("ai-sync-user-mcp-env-file")
+        try {
+            val userHome = Files.createDirectories(temp.resolve("user"))
+            val importFile = temp.resolve("cursor-mcp.json")
+            Files.writeString(temp.resolve(".env"), "SONAR_TOKEN=must-not-enter-central")
+            Files.writeString(
+                importFile,
+                """{"mcpServers":{"sonarqube":{"command":"java","envFile":".env"}}}""",
+            )
+            val central = CentralArtifactService(
+                repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
+                storage = CentralRegistryStorage(temp.resolve("registry")),
+                userEnvironmentVariableStore = object : com.ttxp.aisync.infrastructure.UserEnvironmentVariableStore {
+                    private val values = mutableMapOf<String, String>()
+                    override fun read(name: String): String? = values[name]
+                    override fun write(name: String, value: String) { values[name] = value }
+                    override fun remove(name: String) { values.remove(name) }
+                },
+            )
+            val imported = central.importMcpFileCandidate(
+                central.prepareMcpFileImport(importFile).single(),
+                mapOf("SONAR_TOKEN" to com.ttxp.aisync.domain.McpEnvFileValueChoice.USER_ENVIRONMENT),
+            )
+            val codexTarget = userHome.resolve(".codex/config.toml")
+            Files.createDirectories(codexTarget.parent)
+            Files.writeString(
+                codexTarget,
+                """[mcp_servers.sonarqube]
+command = "java"
+envFile = ".env"
+""",
+            )
+            val service = CentralUserConfigurationSyncService(
+                centralArtifactService = central,
+                userHome = userHome,
+                backupsRoot = temp.resolve("skill-backups"),
+                mcpWriter = McpSafeConfigurationWriter(backupRoot = temp.resolve("mcp-backups")),
+            )
+
+            val managed = central.listManagedMcps().single()
+            assertEquals(ToolType.entries.toSet(), managed.supportedTools)
+            assertTrue("envFile" !in requireNotNull(managed.server).unknownFields)
+            assertEquals(
+                "SONAR_TOKEN",
+                (requireNotNull(managed.server).environment.getValue("SONAR_TOKEN") as com.ttxp.aisync.domain.McpConfigValue.Secret)
+                    .reference.sourceKey,
+            )
+            assertFalse(String(Files.readAllBytes(requireNotNull(managed.activeRevision).storagePath.resolve("mcp.json"))).contains("must-not-enter-central"))
+
+            val states = service.inspectMcpUserSyncStates().statesByArtifact.getValue(imported.artifact.id)
+            assertEquals(CentralUserMcpSyncState.NOT_SYNCED, states[ToolType.CURSOR])
+            assertEquals(CentralUserMcpSyncState.DIFFERENT, states[ToolType.CODEX])
+            assertEquals(CentralUserMcpSyncState.NOT_SYNCED, states[ToolType.CLAUDE])
+
+            val codexPlan = service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CODEX)
+            assertEquals(SyncState.UNMANAGED, codexPlan.state)
+            assertTrue(codexPlan.executionSupported)
+            service.execute(codexPlan, allowUnmanagedOverwrite = true)
+            assertTrue(Files.readString(codexTarget).contains("env_vars = [\"SONAR_TOKEN\"]"))
+            assertFalse(Files.readString(codexTarget).contains("envFile"))
         } finally {
             temp.toFile().deleteRecursively()
         }

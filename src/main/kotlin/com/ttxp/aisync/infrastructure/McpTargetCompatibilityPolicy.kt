@@ -35,6 +35,14 @@ object McpTargetCompatibilityPolicy {
                 if (server.required == true) add("Cursor MCP 配置无法表达 required=true。")
             }
             ToolType.CODEX -> buildList {
+                /*
+                 * Cursor 的 envFile 由宿主在启动 Server 前读取；Codex 没有等价字段。正常显式导入会
+                 * 在中央边界只提取变量名并移除此字段；若旧 Revision 仍携带它，writer 不能展开值或
+                 * 直接丢弃，否则会泄密或让 Server 缺少运行所需环境变量，因此要求先完成转换。
+                 */
+                if (server.unknownFields.containsKey(CURSOR_ENV_FILE_KEY)) {
+                    add("Cursor envFile 需先转换：清除该路径，把其中所需变量名添加为环境变量引用，并将实际值注入 Codex 启动环境。")
+                }
                 // Codex `env_vars` 只能把同名进程变量转发给 MCP 子进程，无法表达
                 // `目标变量名 -> 另一个来源变量名` 的别名关系。静默转换会让 Server 收到错误变量名，
                 // 因此必须在计划阶段阻断，而不能等写后 Hash 校验才暴露问题。
@@ -53,6 +61,14 @@ object McpTargetCompatibilityPolicy {
                 }
             }
             ToolType.CLAUDE -> buildList {
+                /*
+                 * Claude Code 的项目 .mcp.json 支持在 env 等字段中使用 `${VAR}`，但不支持让单个
+                 * Server 加载 envFile。正常导入会先转换成变量名引用；旧 Revision 未转换时，禁止
+                 * writer 展开值或把 Cursor 专属字段原样写入 Claude 后假装同步成功。
+                 */
+                if (server.unknownFields.containsKey(CURSOR_ENV_FILE_KEY)) {
+                    add("Cursor envFile 需先转换：清除该路径，把其中所需变量名添加为环境变量引用，并将实际值注入 Claude 启动环境。")
+                }
                 if (server.name.equals(CLAUDE_RESERVED_SERVER_NAME, ignoreCase = true)) {
                     add("Claude Code 保留 MCP Server 名称 workspace，不能创建或接管。")
                 }
@@ -72,4 +88,7 @@ object McpTargetCompatibilityPolicy {
 
     /** Claude Code 文档声明的保留 Server 名，避免与其内部工作区作用域发生冲突。 */
     private const val CLAUDE_RESERVED_SERVER_NAME = "workspace"
+
+    /** Cursor 单 Server dotenv 文件字段；路径可以保留，但应用绝不能读取其中的变量值。 */
+    private const val CURSOR_ENV_FILE_KEY = "envFile"
 }

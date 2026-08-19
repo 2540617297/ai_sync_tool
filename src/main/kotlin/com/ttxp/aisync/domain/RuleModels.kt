@@ -610,6 +610,14 @@ data class RuleSyncPlanOperation(
     val executionSupported: Boolean = true,
     /** 当前项目正文到期望正文的有限逐行预览；规划失败、无法取得正文时为空。 */
     val contentDiff: RuleContentDiff? = null,
+    /**
+     * Codex 引用模式下，当前 `AGENTS.md` 到合并后期望入口文件的有限逐行预览。
+     *
+     * 该 Diff 与 [contentDiff] 分离：前者解释辅助 ref、强制读取提示及项目自有上下文如何变化，后者
+     * 只解释独立 Guidance 正文。独立文件模式和无法生成共享入口快照时为空；预览不参与执行授权，
+     * 真正的 TOCTOU 安全门仍使用 [containerHash] 与 [desiredContainerHash]。
+     */
+    val auxiliaryContainerDiff: RuleContentDiff? = null,
 )
 
 /**

@@ -60,4 +60,22 @@ class GuideScreenTest {
             )
         }
     }
+
+    /**
+     * 场景：用户在 V1.0.1 安装包中打开“指南 → 更新日志”。
+     * 预期：摘要覆盖本次 envFile、MCP 来源刷新、项目登记确认、编排清理和 Rule 引用修复，且明确
+     * 本次没有数据库迁移；不能继续展示 V1.0.0 初版说明。
+     */
+    @Test
+    fun `v1 0 1 release notes describe the current package changes`() {
+        val notes = guideReleaseNotes.joinToString("\n")
+
+        assertTrue(notes.contains("envFile"))
+        assertTrue(notes.contains("项目发现"))
+        assertTrue(notes.contains("二次确认"))
+        assertTrue(notes.contains("清空编排"))
+        assertTrue(notes.contains("AGENTS.md"))
+        assertTrue(notes.contains("不修改数据库结构"))
+        assertTrue(!notes.contains("1.0.0 正式初版"))
+    }
 }

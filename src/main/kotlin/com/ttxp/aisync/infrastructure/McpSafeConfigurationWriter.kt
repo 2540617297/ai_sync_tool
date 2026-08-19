@@ -252,9 +252,10 @@ class McpSafeConfigurationWriter(
         val staging = target.resolveSibling(".${target.fileName}.ai-sync-staging-$operationId")
         val rollback = if (existed) target.resolveSibling(".${target.fileName}.ai-sync-rollback-$operationId") else null
         // 目标已有的未知键不属于当前版本的受管字段，但 M4 明确要求局部更新不得删除它们。
-        // 因此写后真实 Server Hash 允许与中央 Hash 不同，后续 MCP 基线会分别记录两者。
+        // 已明确识别的其它宿主专属字段不再属于“未知”：例如 envFile 只能在 Cursor 保留，旧版误写
+        // 到 Codex/Claude 时必须随下一次受管更新删除。写后真实 Hash仍允许因其它扩展与中央不同。
         val installedExpectation = expectedInstalledServer(request.tool, request.server).copy(
-            unknownFields = currentServer?.unknownFields.orEmpty() + request.server.unknownFields,
+            unknownFields = mergeUnknownFields(request.tool, currentServer?.unknownFields.orEmpty(), request.server.unknownFields),
         )
         var oldMoved = false
         var newInstalled = false
@@ -426,6 +427,10 @@ class McpSafeConfigurationWriter(
     private fun renderJsonServer(server: McpServerDefinition, existing: ObjectNode?, tool: ToolType): ObjectNode {
         val node = existing?.deepCopy() ?: objectMapper.createObjectNode()
         JSON_MANAGED_KEYS.forEach(node::remove)
+        if (tool != ToolType.CURSOR) {
+            // envFile 是 Cursor 已知宿主字段，不是 Claude 需要保留的未来扩展；清理旧版误写残留。
+            node.remove(CURSOR_ENV_FILE_KEY)
+        }
         server.command?.let { node.put("command", it) }
         if (server.arguments.isNotEmpty()) node.set<ArrayNode>("args", objectMapper.valueToTree(server.arguments))
         server.url?.let { node.put("url", it) }
@@ -539,7 +544,11 @@ class McpSafeConfigurationWriter(
         if (currentServer != null && !removedServerTable) {
             throw IllegalArgumentException("Codex MCP Server 使用当前写入器无法安全局部修改的 inline table 表达，请先改为标准 table。")
         }
-        val mergedUnknown = currentServer?.unknownFields.orEmpty() + server.unknownFields
+        val mergedUnknown = mergeUnknownFields(
+            ToolType.CODEX,
+            currentServer?.unknownFields.orEmpty(),
+            server.unknownFields,
+        )
         val renderedServer = renderTomlServer(server.copy(unknownFields = mergedUnknown), newline)
         val prefix = retained.joinToString(newline).trimEnd()
         val output = if (prefix.isBlank()) renderedServer else "$prefix$newline$newline$renderedServer"
@@ -662,6 +671,15 @@ class McpSafeConfigurationWriter(
     /** TOML 字符串数组。 */
     private fun tomlStringArray(values: List<String>): String = values.joinToString(", ", "[", "]", transform = ::tomlString)
 
+    /** 保留真正未知字段，同时删除目标工具已知无法解释的其它宿主扩展。 */
+    private fun mergeUnknownFields(
+        tool: ToolType,
+        current: Map<String, McpRawValue>,
+        incoming: Map<String, McpRawValue>,
+    ): Map<String, McpRawValue> = current
+        .filterKeys { key -> key != CURSOR_ENV_FILE_KEY || tool == ToolType.CURSOR }
+        .plus(incoming)
+
     /**
      * 解析 TOML table header 的 dotted key。只为识别 section 所属关系，不负责解析值；标准双引号、
      * 单引号和 bare key 均支持，无法解析时返回空集合并保守保留该 section。
@@ -782,6 +800,8 @@ class McpSafeConfigurationWriter(
     }
 
     private companion object {
+        /** Cursor dotenv 路径键；Codex/Claude 更新时应清理旧版误写残留。 */
+        const val CURSOR_ENV_FILE_KEY = "envFile"
         /** Cursor/Claude 已建模键；仅这些键会重建，未知键始终从原节点保留。 */
         val JSON_MANAGED_KEYS = setOf(
             "command", "args", "url", "type", "transport", "cwd", "workingDirectory", "env", "envVars",

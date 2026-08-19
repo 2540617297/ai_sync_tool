@@ -38,6 +38,8 @@ import androidx.compose.ui.window.DialogWindow
 import androidx.compose.ui.window.rememberDialogState
 import com.ttxp.aisync.application.CentralUserMcpSyncState
 import com.ttxp.aisync.domain.ArtifactType
+import com.ttxp.aisync.domain.McpEnvFileImportPlan
+import com.ttxp.aisync.domain.McpEnvFileValueChoice
 import com.ttxp.aisync.domain.ScanIssue
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.domain.UserConfigurationArtifact
@@ -78,6 +80,10 @@ private val UserConfigurationSourceSlotHeight = 58.dp
  * 写入过期交互现场。
  * @param isImporting 是否正在导入一个用户级 MCP；导入期间禁用重复导入和关闭。
  * @param sourceActionMessage 最近一次 MCP/Rule 来源打开或查看动作的结果摘要；Skill 传空。
+ * @param sourceErrorMessage 最近一次来源操作、envFile 读取或导入失败的安全摘要；在本窗口内显示，
+ * 不能写到可能被当前 DialogWindow 遮挡的制品库主页面。
+ * @param pendingMcpEnvFilePlan 用户级 MCP 导入等待逐项确认的短生命周期 dotenv 计划；非 MCP 或无需
+ * 决策时为空。计划只能在本 DialogWindow 的组合树中打开，确保原生 owner 为用户级发现窗口。
  * @param mcpUserSyncStatesByNormalizedName 中央规范化名称到三工具用户级状态的只读快照；只用于
  * 禁用已同步来源，不携带 Hash、配置正文或密钥。
  * @param onRefresh 请求重新扫描用户环境。实际 IO 必须由上层应用服务执行。
@@ -85,6 +91,8 @@ private val UserConfigurationSourceSlotHeight = 58.dp
  * @param onOpenSourceFolder MCP/Rule 来源级“打开文件夹”回调；必须绑定当前物理来源。
  * @param onViewSource MCP/Rule 来源级“查看”回调；父级负责加载受约束的有界只读正文。
  * @param onCompareSource MCP/Rule 来源级“对比”回调；父级实时校验来源并与中央 ACTIVE 比较。
+ * @param onDismissEnvFileImport 取消整个 envFile 导入并释放短生命周期实际值的回调。
+ * @param onConfirmEnvFileImport 提交完整逐项决策；应用服务仍会重新解析来源并执行安全校验。
  * @param onDismiss 关闭窗口；不会修改任何用户或项目文件。
  */
 @Composable
@@ -95,12 +103,16 @@ internal fun UserConfigurationLibraryDialog(
     isRefreshing: Boolean,
     isImporting: Boolean,
     sourceActionMessage: String?,
+    sourceErrorMessage: String?,
+    pendingMcpEnvFilePlan: McpEnvFileImportPlan?,
     mcpUserSyncStatesByNormalizedName: Map<String, Map<ToolType, CentralUserMcpSyncState>>,
     onRefresh: () -> Unit,
     onImportMcp: ((UserConfigurationArtifact) -> Unit)?,
     onOpenSourceFolder: ((UserConfigurationArtifact) -> Unit)?,
     onViewSource: ((UserConfigurationArtifact) -> Unit)?,
     onCompareSource: ((UserConfigurationArtifact) -> Unit)?,
+    onDismissEnvFileImport: () -> Unit,
+    onConfirmEnvFileImport: (Map<String, McpEnvFileValueChoice>) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var query by remember(artifactType) { mutableStateOf("") }
@@ -155,6 +167,9 @@ internal fun UserConfigurationLibraryDialog(
 
                 sourceActionMessage?.let { message ->
                     Text(message, color = MaterialTheme.colorScheme.tertiary, fontSize = 11.sp)
+                }
+                sourceErrorMessage?.let { message ->
+                    Text(message, color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
                 }
 
                 Surface(
@@ -239,6 +254,18 @@ internal fun UserConfigurationLibraryDialog(
                     OutlinedButton(onClick = onDismiss, enabled = !isRefreshing && !isImporting) { Text("关闭") }
                 }
             }
+        }
+        pendingMcpEnvFilePlan?.let { plan ->
+            /*
+             * 决策框必须在用户级发现 DialogWindow 的组合树中创建，Compose Desktop 才会把当前二级
+             * 窗口设为 owner；确认后的补偿错误则通过 sourceErrorMessage 回到同一窗口。
+             */
+            McpEnvFileDecisionDialog(
+                plan = plan,
+                isBusy = isImporting,
+                onDismiss = onDismissEnvFileImport,
+                onConfirm = onConfirmEnvFileImport,
+            )
         }
     }
 }

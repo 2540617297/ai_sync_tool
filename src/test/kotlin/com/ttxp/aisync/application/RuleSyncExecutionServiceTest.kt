@@ -49,7 +49,8 @@ class RuleSyncExecutionServiceTest {
     /**
      * 场景：同一项目通过新版入口订阅两条 Codex Rule，AGENTS.md 已包含项目自有说明。
      * 预期：一次 Bundle 事务安装两个独立 Guidance、一个辅助入口和一个 manifest；Guidance Hash 独立
-     * 保存为基线，人工删除 AGENTS 引用后两条 Rule 仍保持 IN_SYNC。
+     * 保存为基线。人工删除 AGENTS 引用后 Guidance 状态仍为 IN_SYNC，但共享容器 Hash 会驱动
+     * 第二次 Bundle 事务补回已订阅的 ref，且不覆盖项目自有说明。
      */
     @Test
     fun `executes multiple codex rules as one referenced guidance bundle`() {
@@ -95,7 +96,29 @@ class RuleSyncExecutionServiceTest {
             assertTrue(fixture.planning.buildPlan(fixture.targetId).operations.all { it.state == SyncState.IN_SYNC })
 
             Files.writeString(agents, "# Project index\n\nUser removed generated references.\n")
-            assertTrue(fixture.planning.buildPlan(fixture.targetId).operations.all { it.state == SyncState.IN_SYNC })
+            val repairPlan = fixture.planning.buildPlan(fixture.targetId)
+            assertTrue(repairPlan.operations.all { it.state == SyncState.IN_SYNC })
+            assertTrue(repairPlan.operations.all { it.containerHash != it.desiredContainerHash })
+            assertTrue(repairPlan.operations.all {
+                it.auxiliaryContainerDiff?.changeType == RuleContentChangeType.UPDATE
+            })
+            assertTrue(repairPlan.operations.all { operation ->
+                operation.auxiliaryContainerDiff?.lines.orEmpty().any { line ->
+                    line.type == com.ttxp.aisync.domain.RuleContentDiffLineType.ADDED &&
+                        line.text.contains(".codex/guidance/")
+                }
+            })
+
+            val repairResult = fixture.execution().execute(repairPlan)
+            val repairedAgents = Files.readString(agents)
+            assertEquals(1, repairResult.writes.size)
+            assertTrue(repairedAgents.startsWith("# Project index\n\nUser removed generated references.\n"))
+            assertTrue(repairedAgents.contains("修改 Java 文件时使用。"))
+            assertTrue(repairedAgents.contains("代码审查时使用。"))
+            assertEquals(2, Regex("\\.codex/guidance/[^)]+\\.md").findAll(repairedAgents).count())
+            assertTrue(fixture.planning.buildPlan(fixture.targetId).operations.all {
+                it.containerHash == it.desiredContainerHash
+            })
         } finally {
             fixture.close()
         }

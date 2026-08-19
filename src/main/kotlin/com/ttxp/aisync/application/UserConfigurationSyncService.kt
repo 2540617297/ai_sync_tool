@@ -13,6 +13,7 @@ import com.ttxp.aisync.infrastructure.McpConfigurationParser
 import com.ttxp.aisync.infrastructure.McpConfigurationWriteRequest
 import com.ttxp.aisync.infrastructure.McpSafeConfigurationWriter
 import com.ttxp.aisync.infrastructure.McpSemanticFingerprint
+import com.ttxp.aisync.infrastructure.McpTargetCompatibilityPolicy
 import com.ttxp.aisync.infrastructure.NioAtomicPathMover
 import com.ttxp.aisync.infrastructure.SafeDirectoryOperations
 import java.nio.file.Files
@@ -188,6 +189,10 @@ class UserConfigurationSyncService(
         val server = sourceParse.document.servers.firstOrNull { candidate ->
             candidate.name.equals(source.name, ignoreCase = true)
         } ?: error("来源 MCP Server 在扫描后已不存在，请刷新用户环境后重试。")
+        val compatibilityIssues = McpTargetCompatibilityPolicy.issues(targetTool, server)
+        require(compatibilityIssues.isEmpty()) {
+            "来源 MCP 无法无损补齐到 ${targetTool.displayName}：${compatibilityIssues.joinToString("；")}"
+        }
 
         val target = previewTargetPath(source, targetTool)
         safeDirectories.validateTarget(normalizedUserHome, target)

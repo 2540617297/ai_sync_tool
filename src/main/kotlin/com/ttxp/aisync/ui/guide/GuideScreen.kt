@@ -177,7 +177,7 @@ internal val guideTutorials = listOf(
             GuideTutorialStep(
                 title = "登记你的第一个项目",
                 location = "左侧导航 → 项目",
-                action = "可以手动输入路径，也可以点击“选择目录”。选择包含多个工程的工作区后点击“发现并扫描”；若某个工程未被自动发现，可输入该工程目录并点击“手动登记”。",
+                action = "可以手动输入路径，也可以点击“选择目录”。选择包含多个工程的工作区后点击“发现并扫描”；若某个工程未被自动发现，可输入该工程目录并点击“手动登记”，核对弹窗中的目录后确认登记。",
                 result = "左侧“环境与项目”出现工作区和子项目；应用只读扫描可证明的工程目录，并发现其中的 Skill、MCP、Rule。",
                 caution = "请选择项目根目录或工作区上级目录，不要选择整个磁盘；手动登记也不会直接修改工程文件。",
                 illustration = GuideIllustration.PROJECT_REGISTRATION,
@@ -1137,13 +1137,19 @@ private fun GuideResourceSection(
     }
 }
 
-/** 当前安装包的内置更新摘要；版本号由 Gradle 生成资源展示，不在 UI 中重复维护。 */
-private val guideReleaseNotes = listOf(
-    "AI Sync Tool 1.0.0 正式初版",
-    "指南更新日志与设置页新增 GitHub 正式 Release 检测和 MSI 下载入口",
-    "全新指南页：核心概念、推荐工作流和图文操作教程",
-    "初版包含 Skill、MCP、Rule 中央制品与安全同步流程",
-    "同步计划执行前重新规划，并强化 Diff、备份和恢复证据",
+/**
+ * V1.0.1 安装包的内置更新摘要。
+ *
+ * 版本号由 Gradle 生成资源在弹窗标题区展示，列表只描述本次能力变化，避免下一次改版本时标题与
+ * 构建资源不一致。内容必须与根目录 `UpdateNotes.md` 的用户可见语义保持一致，但压缩为弹窗可读长度。
+ */
+internal val guideReleaseNotes = listOf(
+    "Cursor envFile 导入增加逐变量“值 / 环境变量 / 忽略”决策；取消导入不会修改中央库或用户环境。",
+    "MCP 三端兼容提示更明确：Cursor 可保留 envFile，Codex 与 Claude Code 会在未转换时安全阻断。",
+    "MCP 项目发现可识别经确认转换后的等价配置，并在来源文件变化时先提示刷新再继续操作。",
+    "手动登记项目增加规范化目录二次确认；同步中心清空编排时会同时清除本次选择的目标项目。",
+    "Codex Rule Diff 分开展示 Guidance 与 AGENTS.md，并可安全补回被删除的标准辅助引用。",
+    "本次不修改数据库结构；现有中央制品、Revision、订阅、同步基线和操作记录保持不变。",
 )
 
 /**
@@ -1154,12 +1160,20 @@ private val guideReleaseNotes = listOf(
  */
 @Composable
 private fun ChangelogDialog(updateService: ApplicationUpdateService, onDismiss: () -> Unit) {
+    val currentVersion = remember(updateService) { updateService.currentVersionOrNull()?.toString() }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("更新日志") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("当前安装包摘要", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    currentVersion?.let { "当前安装包 v$it 摘要" } ?: "当前安装包摘要",
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
                 guideReleaseNotes.forEach { note ->
                     Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.Top) {
                         Icon(

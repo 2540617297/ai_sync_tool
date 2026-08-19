@@ -505,6 +505,32 @@ class ArtifactLibraryNavigationTest {
     }
 
     /**
+     * 验证目标：项目 MCP 导入遇到过期扫描缓存后，只能重新绑定用户点击的同一物理来源。
+     * 场景：刷新后的列表同时包含同名 Server 的其它项目、其它工具以及目标来源的新 Hash。
+     * 输入：刷新前 occurrence 与混合顺序的刷新后候选；不访问真实文件或数据库。
+     * 预期：返回四重身份完全一致且携带新 Hash 的来源；目标缺失或身份重复时安全返回空，绝不取首项。
+     */
+    @Test
+    fun `rebinds exact mcp occurrence after refreshing stale project cache`() {
+        val previous = mcpGroup(
+            name = "database",
+            transport = McpTransport.STDIO,
+            projectName = "order-service",
+            tool = ToolType.CURSOR,
+        ).occurrences.single()
+        val refreshed = previous.copy(sourceChecksum = "refreshed-hash")
+        val otherProject = previous.copy(projectId = "other-project", projectName = "payment-service")
+        val otherTool = previous.copy(tool = ToolType.CODEX)
+
+        assertEquals(
+            refreshed,
+            findRefreshedMcpOccurrence(previous, listOf(otherProject, otherTool, refreshed)),
+        )
+        assertNull(findRefreshedMcpOccurrence(previous, listOf(otherProject, otherTool)))
+        assertNull(findRefreshedMcpOccurrence(previous, listOf(refreshed, refreshed.copy())))
+    }
+
+    /**
      * 创建 MCP 项目发现测试夹具。路径和配置均为纯内存模型，不要求文件真实存在，也不会触发 IO。
      *
      * @param name MCP Server 名称，作为弹窗名称查询字段。
