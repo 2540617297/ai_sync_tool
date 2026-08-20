@@ -72,6 +72,27 @@ class CursorSkillSyncTargetPolicyTest {
     }
 
     /**
+     * 验证目标：一个无关非法 Skill 不能阻断 Cursor 对其它合法目标的只读定位。
+     * 场景：`.cursor/skills` 下先后存在非法大写 name 和逻辑名为 `review` 的合法目录。
+     * 输入：中央规范名 `review`，设置主目标为共享 `.agents/skills`。
+     * 预期：非法候选被局部忽略，合法物理目录仍进入目标并集，且方法不抛异常。
+     */
+    @Test
+    fun `ignores unrelated invalid skill name while resolving cursor targets`() {
+        val project = createTempDirectory("cursor-target-invalid-neighbor")
+        writeSkill(project.resolve(".cursor/skills/broken"), "Broken-Name")
+        writeSkill(project.resolve(".cursor/skills/team-review"), "review")
+
+        val paths = CursorSkillSyncTargetPolicy.relativePaths(
+            project,
+            "review",
+            CursorSkillDirectory.DOT_AGENTS,
+        )
+
+        assertEquals(listOf(".agents/skills/review", ".cursor/skills/team-review"), paths)
+    }
+
+    /**
      * 创建一个普通目录型 Skill。
      *
      * @param directory 临时项目内的目标目录，不得指向真实用户路径。

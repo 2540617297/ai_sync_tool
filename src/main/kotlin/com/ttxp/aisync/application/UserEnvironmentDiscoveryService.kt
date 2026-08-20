@@ -11,6 +11,7 @@ import com.ttxp.aisync.infrastructure.FileHasher
 import com.ttxp.aisync.infrastructure.LocalFolderOpener
 import com.ttxp.aisync.infrastructure.McpConfigurationParser
 import com.ttxp.aisync.infrastructure.SkillFrontmatterParser
+import com.ttxp.aisync.infrastructure.SkillNamePolicy
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -191,7 +192,13 @@ class UserEnvironmentDiscoveryService(
             issues += ScanIssue(descriptor, error.message ?: "解析用户 Skill 的 SKILL.md 失败")
             emptyMap()
         }
-        val name = metadata["name"].orEmpty().ifBlank { skillDirectory.fileName.toString() }
+        val fallbackName = skillDirectory.fileName.toString()
+        val name = runCatching { SkillNamePolicy.resolve(metadata, fallbackName) }.getOrElse { error ->
+            // 用户级扫描不能因一个损坏 Skill 阻断其它工具配置；保留目录身份供界面定位，但导入会
+            // 再次校验并拒绝非法显式 name，不能把回退结果冒充成已验证的中央身份。
+            issues += ScanIssue(descriptor, error.message ?: "用户 Skill name 无效")
+            fallbackName
+        }
         putMergedArtifact(
             artifacts,
             UserConfigurationArtifact(

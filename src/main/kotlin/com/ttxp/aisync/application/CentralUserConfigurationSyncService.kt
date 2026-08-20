@@ -11,6 +11,11 @@ import com.ttxp.aisync.domain.SkillVariantFileDiff
 import com.ttxp.aisync.domain.SyncOperationType
 import com.ttxp.aisync.domain.SyncState
 import com.ttxp.aisync.domain.ToolType
+import com.ttxp.aisync.domain.UserSkillSyncAuditRecord
+import com.ttxp.aisync.domain.UserSkillSyncAuditStatus
+import com.ttxp.aisync.domain.UserMcpSyncAuditRecord
+import com.ttxp.aisync.domain.UserMcpSyncAuditStatus
+import com.ttxp.aisync.domain.UserMcpSyncSourceKind
 import com.ttxp.aisync.infrastructure.AppPaths
 import com.ttxp.aisync.infrastructure.AtomicPathMover
 import com.ttxp.aisync.infrastructure.FileHasher
@@ -24,9 +29,16 @@ import com.ttxp.aisync.infrastructure.McpSemanticFingerprint
 import com.ttxp.aisync.infrastructure.McpTargetCompatibilityPolicy
 import com.ttxp.aisync.infrastructure.NioAtomicPathMover
 import com.ttxp.aisync.infrastructure.SafeDirectoryOperations
+import com.ttxp.aisync.infrastructure.SyncBackupLayout
+import com.ttxp.aisync.infrastructure.database.UserSkillSyncAuditRepository
+import com.ttxp.aisync.infrastructure.database.SqliteDatabase
+import com.ttxp.aisync.infrastructure.database.SqliteUserSkillSyncAuditRepository
+import com.ttxp.aisync.infrastructure.database.SqliteUserMcpSyncAuditRepository
+import com.ttxp.aisync.infrastructure.database.UserMcpSyncAuditRepository
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.time.Instant
 import java.util.Locale
 import java.util.UUID
 
@@ -51,7 +63,7 @@ class CentralUserConfigurationSyncService(
     userHome: Path = Path.of(requireNotNull(System.getProperty("user.home")) { "无法确定当前用户主目录。" }),
     private val codexSkillDirectory: CodexSkillDirectory = AppPaths.codexSkillDirectory(),
     private val cursorSkillDirectory: CursorSkillDirectory = AppPaths.cursorSkillDirectory(),
-    private val backupsRoot: Path = AppPaths.backupsDirectory().resolve("user-targets"),
+    private val backupsRoot: Path = AppPaths.backupsDirectory(),
     private val fileHasher: FileHasher = FileHasher(),
     private val fileDiffService: FileDiffService = FileDiffService(fileHasher),
     private val skillVariantComparisonService: SkillVariantComparisonService =
@@ -64,6 +76,9 @@ class CentralUserConfigurationSyncService(
     private val mcpEnvFileConverter: McpEnvFileConverter = McpEnvFileConverter(),
     private val mcpDifferenceService: McpDifferenceService = McpDifferenceService(),
     private val mcpWriter: McpSafeConfigurationWriter = McpSafeConfigurationWriter(),
+    private val userSkillSyncAuditRepository: UserSkillSyncAuditRepository = UserSkillSyncAuditRepository.NONE,
+    private val userMcpSyncAuditRepository: UserMcpSyncAuditRepository = UserMcpSyncAuditRepository.NONE,
+    private val now: () -> Instant = Instant::now,
 ) {
     /** 构造时固定规范化用户根，避免执行期间系统属性变化扩大路径边界。 */
     private val normalizedUserHome = userHome.toAbsolutePath().normalize()
@@ -227,6 +242,7 @@ class CentralUserConfigurationSyncService(
     fun execute(
         approvedPlan: CentralUserSyncPlan,
         allowUnmanagedOverwrite: Boolean,
+        batchId: String = UUID.randomUUID().toString(),
     ): CentralUserSyncResult {
         val fresh = plan(approvedPlan.artifactId, approvedPlan.artifactType, approvedPlan.targetTool)
         require(fresh == approvedPlan) { "用户级目标或中央制品已变化，请重新生成同步计划。" }
@@ -238,10 +254,111 @@ class CentralUserConfigurationSyncService(
             "用户级目标已有不同内容，但本次执行未携带接管授权。"
         }
         return when (fresh.artifactType) {
-            ArtifactType.SKILL -> executeSkill(fresh)
-            ArtifactType.MCP -> executeMcp(fresh)
+            ArtifactType.SKILL -> executeAuditedSkill(fresh, batchId)
+            ArtifactType.MCP -> executeAuditedMcp(fresh, batchId)
             ArtifactType.RULE -> error(fresh.explanation)
         }
+    }
+
+    /**
+     * 在中央 MCP 改写用户共享配置前创建独立审计，并把 writer 返回的 before 备份写入终态。
+     *
+     * 审计刻意不保存目标文件 Hash、Server canonical 或 Diff，因为其中可能包含用户明确选择的
+     * Literal 密钥值；STARTED 中断只提示人工核对，不能借用项目 MCP 的双 Hash 恢复协议。
+     */
+    private fun executeAuditedMcp(plan: CentralUserSyncPlan, batchId: String): CentralUserSyncResult {
+        require(batchId.isNotBlank()) { "用户级 MCP 同步批次 ID 不能为空。" }
+        val auditId = UUID.randomUUID().toString()
+        userMcpSyncAuditRepository.create(
+            UserMcpSyncAuditRecord(
+                id = auditId,
+                batchId = batchId,
+                sourceKind = UserMcpSyncSourceKind.CENTRAL,
+                artifactId = plan.artifactId,
+                activeVersionId = requireNotNull(plan.activeVersionId) { "用户级 MCP 计划缺少 ACTIVE Revision。" },
+                serverName = plan.artifactName,
+                sourceTool = null,
+                targetTool = plan.targetTool,
+                targetPath = requireNotNull(plan.targetPath) { "用户级 MCP 计划缺少目标路径。" },
+                operationType = plan.operationType,
+                status = UserMcpSyncAuditStatus.STARTED,
+                createdAt = now(),
+                completedAt = null,
+                backupPath = null,
+                errorMessage = null,
+            ),
+        )
+        val result = try {
+            executeMcp(plan, batchId, auditId)
+        } catch (error: Exception) {
+            runCatching { userMcpSyncAuditRepository.markFailed(auditId, safeAuditError(error), null, now()) }
+            throw error
+        }
+        try {
+            userMcpSyncAuditRepository.markSucceeded(auditId, result.backupPath, now())
+        } catch (auditError: Exception) {
+            throw IllegalStateException(
+                "用户级 MCP 已同步，但操作日志未能完成：${safeAuditError(auditError)}",
+                auditError,
+            )
+        }
+        return result
+    }
+
+    /**
+     * 在任何目标变更前创建独立用户级审计，并把成功或失败终态写回同一记录。
+     *
+     * 审计只复用界面批次 ID 做展示聚合，不创建项目、订阅或同步基线。终态落库失败时保留 STARTED，
+     * 让操作日志明确提示人工核对；不能把已经发生的文件变更伪报为没有执行。
+     */
+    private fun executeAuditedSkill(plan: CentralUserSyncPlan, batchId: String): CentralUserSyncResult {
+        require(batchId.isNotBlank()) { "用户级 Skill 同步批次 ID 不能为空。" }
+        val auditId = UUID.randomUUID().toString()
+        val target = requireNotNull(plan.targetPath) { "用户级 Skill 计划缺少目标路径。" }
+        userSkillSyncAuditRepository.create(
+            UserSkillSyncAuditRecord(
+                id = auditId,
+                batchId = batchId,
+                artifactId = plan.artifactId,
+                activeVersionId = requireNotNull(plan.activeVersionId) { "用户级 Skill 计划缺少 ACTIVE Revision。" },
+                skillName = plan.artifactName,
+                targetTool = plan.targetTool,
+                targetPath = target,
+                operationType = plan.operationType,
+                expectedCentralHash = plan.centralContentHash,
+                expectedTargetHash = plan.targetContentHash,
+                status = UserSkillSyncAuditStatus.STARTED,
+                createdAt = now(),
+                completedAt = null,
+                actualTargetHash = null,
+                backupPath = null,
+                errorMessage = null,
+            ),
+        )
+        val expectedBackup = skillBackupPath(batchId, auditId)
+        val result = try {
+            executeSkill(plan, expectedBackup)
+        } catch (error: Exception) {
+            val retainedBackup = expectedBackup.takeIf { path -> Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) }
+            runCatching {
+                userSkillSyncAuditRepository.markFailed(auditId, safeAuditError(error), retainedBackup, now())
+            }
+            throw error
+        }
+        try {
+            userSkillSyncAuditRepository.markSucceeded(
+                id = auditId,
+                actualTargetHash = plan.centralContentHash,
+                backupPath = result.backupPath,
+                completedAt = now(),
+            )
+        } catch (auditError: Exception) {
+            throw IllegalStateException(
+                "用户级 Skill 已同步，但操作日志未能完成：${safeAuditError(auditError)}",
+                auditError,
+            )
+        }
+        return result
     }
 
     /** Skill 计划只比较中央工作目录与目标目录 Hash，不读取或执行其中脚本。 */
@@ -421,7 +538,7 @@ class CentralUserConfigurationSyncService(
     }
 
     /** Skill 执行保留成功前备份，并通过同父原子移动实现创建或替换。 */
-    private fun executeSkill(plan: CentralUserSyncPlan): CentralUserSyncResult {
+    private fun executeSkill(plan: CentralUserSyncPlan, expectedBackup: Path): CentralUserSyncResult {
         if (plan.operationType == SyncOperationType.NO_CHANGE) {
             return CentralUserSyncResult(plan, changed = false, backupPath = null)
         }
@@ -438,12 +555,7 @@ class CentralUserConfigurationSyncService(
         val staging = target.resolveSibling(".${target.fileName}.central-user-staging-$token")
         val rollback = target.resolveSibling(".${target.fileName}.central-user-rollback-$token")
         val targetExisted = Files.exists(target, LinkOption.NOFOLLOW_LINKS)
-        val backup = if (targetExisted) {
-            backupsRoot.resolve(token).resolve(plan.targetTool.name.lowercase(Locale.ROOT)).resolve(target.fileName)
-                .toAbsolutePath().normalize()
-        } else {
-            null
-        }
+        val backup = expectedBackup.takeIf { targetExisted }
         try {
             safeDirectories.copyTree(source, staging)
             require(fileHasher.hash(staging) == plan.centralContentHash) { "用户级 Skill staging Hash 不一致。" }
@@ -479,8 +591,20 @@ class CentralUserConfigurationSyncService(
         }
     }
 
+    /** 按统一操作批次布局生成完整 before 目录；审计 ID 保证同一批次内多目标互不碰撞。 */
+    private fun skillBackupPath(batchId: String, auditId: String): Path =
+        SyncBackupLayout.batchDirectory(backupsRoot, batchId)
+            .resolve("user-skill-$auditId")
+            .resolve("before")
+            .toAbsolutePath()
+            .normalize()
+
+    /** 错误审计只保留有界摘要，避免第三方异常正文或路径内容无限进入 SQLite。 */
+    private fun safeAuditError(error: Throwable): String =
+        (error.message ?: error::class.simpleName ?: "未知错误").take(MAX_SAFE_AUDIT_ERROR_LENGTH)
+
     /** MCP 执行通过共享安全写入器局部新增/更新 Server，并保留其它配置。 */
-    private fun executeMcp(plan: CentralUserSyncPlan): CentralUserSyncResult {
+    private fun executeMcp(plan: CentralUserSyncPlan, batchId: String, auditId: String): CentralUserSyncResult {
         if (plan.operationType == SyncOperationType.NO_CHANGE) {
             return CentralUserSyncResult(plan, changed = false, backupPath = null)
         }
@@ -496,6 +620,9 @@ class CentralUserConfigurationSyncService(
                 server = server,
                 expectedFileHash = plan.targetFileHash,
                 expectedServerHash = plan.targetContentHash,
+                backupBatchId = batchId,
+                backupJobId = batchId,
+                backupOperationId = auditId,
                 backupProjectName = "用户级-${plan.targetTool.displayName}",
             ),
         )
@@ -545,6 +672,26 @@ class CentralUserConfigurationSyncService(
             configurationPath = sourcePath,
             central = centralServer,
         ) ?: currentServer
+    }
+
+    companion object {
+        /** 独立审计错误摘要上限；与其它操作审计保持同一数量级。 */
+        private const val MAX_SAFE_AUDIT_ERROR_LENGTH = 500
+
+        /**
+         * 使用当前应用数据根构造生产服务。
+         *
+         * 中央服务实例由应用根复用；这里只为用户级 Skill/MCP 注入独立审计仓储，不改变中央仓储身份，
+         * 也不让用户级操作进入项目同步作业表。
+         */
+        fun createDefault(centralArtifactService: CentralArtifactService): CentralUserConfigurationSyncService {
+            val database = SqliteDatabase(AppPaths.databasePath())
+            return CentralUserConfigurationSyncService(
+                centralArtifactService = centralArtifactService,
+                userSkillSyncAuditRepository = SqliteUserSkillSyncAuditRepository(database),
+                userMcpSyncAuditRepository = SqliteUserMcpSyncAuditRepository(database),
+            )
+        }
     }
 }
 

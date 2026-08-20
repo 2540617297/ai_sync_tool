@@ -117,6 +117,27 @@ class CodexSkillSyncTargetPolicyTest {
         assertEquals(listOf(".codex/skills/review"), paths)
     }
 
+    /**
+     * 验证目标：损坏的旁路 Skill 不得扩大为整个 Codex 目标规划失败。
+     * 场景：共享根同时包含声明大写非法 name 的无关目录，以及当前制品的合法逻辑同名目录。
+     * 输入：中央规范名 `review`，设置主目标为 `.codex/skills`。
+     * 预期：忽略非法候选并继续复用合法 `.agents/skills/team-review`，方法不抛异常。
+     */
+    @Test
+    fun `ignores unrelated invalid skill name while resolving codex targets`() {
+        val project = createTempDirectory("codex-target-invalid-neighbor")
+        writeSkill(project.resolve(".agents/skills/broken"), "Broken-Name")
+        writeSkill(project.resolve(".agents/skills/team-review"), "review")
+
+        val paths = CodexSkillSyncTargetPolicy.relativePaths(
+            project,
+            "review",
+            CodexSkillDirectory.DOT_CODEX,
+        )
+
+        assertEquals(listOf(".codex/skills/review", ".agents/skills/team-review"), paths)
+    }
+
     /** 创建一个可由同步目标策略证明身份的普通目录型 Skill。 */
     private fun writeSkill(directory: java.nio.file.Path, logicalName: String) {
         Files.createDirectories(directory)

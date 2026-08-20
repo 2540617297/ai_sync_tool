@@ -3,6 +3,7 @@ package com.ttxp.aisync.application
 import com.ttxp.aisync.domain.CodexSkillDirectory
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.infrastructure.SkillFrontmatterParser
+import com.ttxp.aisync.infrastructure.SkillNamePolicy
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -90,10 +91,12 @@ object CodexSkillSyncTargetPolicy {
                 .filterNot { candidate -> candidate.fileName.toString().startsWith(".") }
                 .mapNotNull { candidate ->
                     val descriptor = candidate.resolve("SKILL.md")
-                    val metadata = runCatching { SkillFrontmatterParser.parse(descriptor) }.getOrNull() ?: return@mapNotNull null
-                    val logicalName = metadata["name"].orEmpty().ifBlank { candidate.fileName.toString() }
-                        .trim()
-                        .lowercase(Locale.ROOT)
+                    // 一个标准根可能同时包含多个互不相关的 Skill。解析失败或显式 name 不满足公共
+                    // 格式时，只能排除当前候选；不能让损坏的旁路目录阻断其它合法制品的同步规划。
+                    val logicalName = runCatching {
+                        val metadata = SkillFrontmatterParser.parse(descriptor)
+                        SkillNamePolicy.resolve(metadata, candidate.fileName.toString())
+                    }.getOrNull()?.trim()?.lowercase(Locale.ROOT) ?: return@mapNotNull null
                     candidate.takeIf { logicalName == normalizedArtifactName }
                 }
                 .sortedBy { candidate -> candidate.toString().lowercase(Locale.ROOT) }

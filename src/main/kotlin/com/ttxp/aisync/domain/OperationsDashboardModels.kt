@@ -49,10 +49,10 @@ data class DeploymentStatusSnapshot(
 )
 
 /**
- * 最近同步任务或独立 Skill/MCP 移除审计的统一只读操作明细，专供历史和诊断页面展示。
+ * 最近同步任务、用户级同步审计或独立 Skill/MCP 移除审计的统一只读操作明细，专供历史和诊断页面展示。
  *
- * 普通作业来自同步持久化快照；Skill/MCP 移除由独立审计记录投影为不可回滚的单操作批次。即使项目、
- * 订阅或中央制品后来被移除，仍可解释当时执行了什么。
+ * 普通作业来自项目同步持久化快照；用户级同步和 Skill/MCP 移除由独立审计记录投影为不可回滚的
+ * 只读批次。即使项目、订阅或中央制品后来被移除，仍可解释当时执行了什么。
  * [operations] 中的备份、staging 和 rollback 路径只用于诊断展示，界面不得直接移动或删除这些路径。
  */
 data class SyncJobHistoryItem(
@@ -96,8 +96,8 @@ data class OperationLogEntry(
  * 操作日志页一次加载得到的任务、恢复关注项与本地诊断路径。
  *
  * @property recentJobs 最近任务，按创建时间倒序，最多由服务层配置的安全上限决定。
- * @property attentionJobs 尚在中间态或已经进入 RECOVERY_REQUIRED 的作业；这些作业需要用户关注，
- * 但只有非终态作业可交给既有自动恢复器再次判断。
+ * @property attentionJobs 尚在中间态或已经进入 RECOVERY_REQUIRED 的项目作业与用户级审计批次；
+ * 它们都需要用户关注，但用户级 STARTED 只允许人工核对，不能交给项目自动恢复器处理。
  */
 data class OperationsDashboardSnapshot(
     val recentJobs: List<SyncJobHistoryItem>,
@@ -115,7 +115,7 @@ data class OperationsDashboardSnapshot(
  * 设置页不再承载操作历史和本地路径诊断，因此这里只加载中间态或 `RECOVERY_REQUIRED` 作业及其
  * 恢复判断所需的操作记录，避免为了一个计数同时构建最近 100 个作业的日志时间线。
  *
- * @property attentionJobs 需要用户关注的作业及其持久化操作证据，按仓储顺序返回。
+ * @property attentionJobs 需要用户关注的项目作业或用户级审计批次及其持久化操作证据，按最早时间返回。
  * @property loadedAt 本次数据库读取完成时间，只用于提示快照新鲜度。
  */
 data class RecoveryAttentionSnapshot(

@@ -43,15 +43,15 @@ class CentralArtifactServiceTest {
     /**
      * 场景：用户通过制品库“导入 ZIP”选择一个根级包含 `SKILL.md` 的压缩包。
      *
-     * 预期：ZIP 文件名成为 Skill 名称，内容通过与文件夹导入相同的 Revision 流程进入中央工作目录；
-     * 源 ZIP 保持原样，重复导入相同包不会制造新版本。
+     * 预期：`SKILL.md.name` 成为 Skill 名称并决定中央工作目录，ZIP 文件名只作为缺失 name 时的
+     * 回退；源 ZIP 保持原样，重复导入相同包不会制造新版本。
      */
     @Test
     fun `imports a selected skill zip into central artifacts`() {
         val temp = Files.createTempDirectory("ai-sync-zip-skill-import-test")
         try {
             val zip = temp.resolve("release-review.zip")
-            val content = skillContent("release-review", "imported from zip")
+            val content = skillContent("portable-release-review", "imported from zip")
             ZipOutputStream(Files.newOutputStream(zip), StandardCharsets.UTF_8).use { output ->
                 output.putNextEntry(ZipEntry("SKILL.md"))
                 output.write(content.toByteArray(StandardCharsets.UTF_8))
@@ -63,9 +63,11 @@ class CentralArtifactServiceTest {
             )
 
             val first = service.importSkillZip(zip)
-            assertEquals("release-review", first.artifact.name)
+            assertEquals("portable-release-review", first.artifact.name)
+            val firstWorkingPath = assertNotNull(first.artifact.workingPath)
+            assertEquals("portable-release-review", firstWorkingPath.fileName.toString())
             assertEquals(ArtifactImportChange.CREATED_REVISION, first.change)
-            assertEquals(content, Files.readString(assertNotNull(first.artifact.workingPath).resolve("SKILL.md")))
+            assertEquals(content, Files.readString(firstWorkingPath.resolve("SKILL.md")))
             assertTrue(Files.exists(zip), "ZIP 导入不能移动或删除用户选择的源文件")
 
             val duplicate = service.importSkillZip(zip)
@@ -79,8 +81,8 @@ class CentralArtifactServiceTest {
     /**
      * 场景：用户从系统目录选择器选中一个不属于项目缓存或标准用户目录的普通 Skill 根。
      *
-     * 预期：应用服务直接把目录导入中央平铺工作目录并创建 r1，重复导入不增版；来源内容变化后
-     * 再次导入创建 r2，同时用户选择的原目录和文件保持原位且不被中央流程反向修改。
+     * 预期：应用服务使用 `SKILL.md.name` 而非下载目录名创建中央平铺工作目录和 r1，重复导入不
+     * 增版；来源内容变化后再次导入创建 r2，同时原目录和文件保持原位且不被中央流程反向修改。
      */
     @Test
     fun `imports a selected skill directory directly into central artifacts`() {
@@ -88,7 +90,7 @@ class CentralArtifactServiceTest {
         try {
             val source = Files.createDirectories(temp.resolve("downloads/code-review"))
             val sourceFile = source.resolve("SKILL.md")
-            val firstContent = skillContent("code-review", "first selected version")
+            val firstContent = skillContent("portable-code-review", "first selected version")
             Files.writeString(sourceFile, firstContent)
             val service = CentralArtifactService(
                 repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
@@ -97,15 +99,18 @@ class CentralArtifactServiceTest {
 
             val first = service.importSkillDirectory(source)
             assertEquals(ArtifactImportChange.CREATED_REVISION, first.change)
+            assertEquals("portable-code-review", first.artifact.name)
+            val firstWorkingPath = assertNotNull(first.artifact.workingPath)
+            assertEquals("portable-code-review", firstWorkingPath.fileName.toString())
             assertEquals(1L, first.revision.catalogRevision)
-            assertEquals(firstContent, Files.readString(assertNotNull(first.artifact.workingPath).resolve("SKILL.md")))
+            assertEquals(firstContent, Files.readString(firstWorkingPath.resolve("SKILL.md")))
             assertEquals(firstContent, Files.readString(sourceFile), "直接导入不能修改用户选择的来源目录")
 
             val duplicate = service.importSkillDirectory(source)
             assertEquals(ArtifactImportChange.NO_CHANGE, duplicate.change)
             assertEquals(1, service.listRevisions(first.artifact.id).size)
 
-            val secondContent = skillContent("code-review", "second selected version")
+            val secondContent = skillContent("portable-code-review", "second selected version")
             Files.writeString(sourceFile, secondContent)
             val second = service.importSkillDirectory(source)
             assertEquals(ArtifactImportChange.CREATED_REVISION, second.change)
@@ -418,7 +423,7 @@ class CentralArtifactServiceTest {
                 repository = SqliteCentralArtifactRepository(database),
                 storage = storage,
             )
-            val workingPath = Files.createDirectories(storage.skillWorkingRoot().resolve("my-manual-skill"))
+            val workingPath = Files.createDirectories(storage.skillWorkingRoot().resolve("manual-drop-folder"))
             val skillFile = workingPath.resolve("SKILL.md")
             val firstContent = skillContent("my-manual-skill", "first")
             val secondContent = skillContent("my-manual-skill", "second")
@@ -432,6 +437,7 @@ class CentralArtifactServiceTest {
             assertEquals(1, firstRefresh.createdRevisionCount)
             assertTrue(firstRefresh.issues.isEmpty())
             val artifact = service.listLocalArtifacts().single()
+            assertEquals("my-manual-skill", artifact.name)
             val firstRevision = service.listRevisions(artifact.id).single()
             assertEquals(workingPath.toAbsolutePath().normalize(), artifact.workingPath)
             assertEquals("r1", firstRevision.storagePath.fileName.toString())

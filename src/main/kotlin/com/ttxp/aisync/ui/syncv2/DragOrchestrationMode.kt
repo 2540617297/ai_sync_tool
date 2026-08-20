@@ -392,8 +392,8 @@ internal fun resolveArtifactDragPayload(
  *
  * @param onRefresh 用户主动刷新中央制品、项目、订阅及状态快照的回调；有效项目选择和编排草稿
  * 由上层在刷新完成后按稳定 ID 裁剪保留。
- * @param onClearAssignments 清空本轮项目/用户级编排草稿的回调；项目目标选择也由上层在临时订阅
- * 撤销成功后统一清空，当前用户目标仍作为独立的一次性落点保留选择状态。
+ * @param onClearAssignments 清空本轮项目/用户级编排草稿的回调；项目和当前用户目标选择也由上层
+ * 在临时订阅撤销成功后统一清空，确保按钮语义覆盖“同步目标”中的全部落点。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -893,9 +893,10 @@ internal fun DragOrchestrationMode(
                     fontWeight = FontWeight.SemiBold,
                 )
                 OutlinedButton(
-                    // 即使尚未拖入制品，只要同步目标中还有项目，“清空编排”也必须允许移除这些项目。
+                    // 即使尚未拖入制品，只要同步目标中还有项目或当前用户，“清空编排”也必须可用。
                     enabled = !isBusy && (
-                        selectedProjects.isNotEmpty() || assignments.isNotEmpty() || userAssignments.isNotEmpty()
+                        selectedProjects.isNotEmpty() || userTargetSelected ||
+                            assignments.isNotEmpty() || userAssignments.isNotEmpty()
                     ),
                     border = BorderStroke(1.dp, SyncCenterV2Purple),
                     onClick = onClearAssignments,

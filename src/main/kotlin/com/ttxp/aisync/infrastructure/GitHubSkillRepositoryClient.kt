@@ -159,7 +159,9 @@ class GitHubSkillRepositoryClient(
                     val installName = if (relative.isBlank()) repository.name else dir.fileName.toString()
                     validateInstallName(installName)
                     val metadata = SkillFrontmatterParser.parse(manifest)
-                    val displayName = metadata["name"]?.trim().takeUnless { it.isNullOrEmpty() } ?: installName
+                    // 仓库列表与最终中央导入必须共享同一逻辑身份；否则卡片显示 name、下载却按目录名
+                    // 建档，会导致状态无法关联。非法显式 name 直接使本次只读刷新失败并提示修复仓库。
+                    val displayName = SkillNamePolicy.resolve(metadata, installName)
                     val description = metadata["description"].orEmpty().trim().take(MAX_DESCRIPTION_CHARS)
                     results += DiscoverableRepositorySkill(
                         repositoryId = repository.id,

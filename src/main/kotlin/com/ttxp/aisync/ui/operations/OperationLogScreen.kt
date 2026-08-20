@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -147,6 +148,8 @@ fun OperationLogScreen(
     var query by remember { mutableStateOf("") }
     var selectedType by remember { mutableStateOf<ArtifactType?>(null) }
     var selectedStatus by remember { mutableStateOf<SyncJobStatus?>(null) }
+    // 每次成功刷新推进版本，驱动保留状态的 LazyColumn 主动回到首项；仅重组不能解除稳定 key 的旧行锚点。
+    var batchListRefreshVersion by remember { mutableStateOf(0L) }
     val scope = rememberCoroutineScope()
 
     /**
@@ -161,7 +164,22 @@ fun OperationLogScreen(
             isLoading = true
             errorMessage = null
             runCatching { withContext(Dispatchers.IO) { operationsService.loadSnapshot() } }
-                .onSuccess { loaded -> snapshot = loaded }
+                .onSuccess { loaded ->
+                    snapshot = loaded
+                    // 刷新语义是查看最新持久化事实；筛选继续保留，但选择必须切到筛选结果中的最新批次，
+                    // 否则左侧即使出现新记录，右侧仍会停留在刷新前的旧作业。
+                    selectedBatchId = latestVisibleOperationBatchId(
+                        snapshot = loaded,
+                        query = query,
+                        artifactType = selectedType,
+                        status = selectedStatus,
+                    )
+                    batchListRefreshVersion = if (batchListRefreshVersion == Long.MAX_VALUE) {
+                        0L
+                    } else {
+                        batchListRefreshVersion + 1L
+                    }
+                }
                 .onFailure { error -> errorMessage = error.message ?: "操作日志加载失败。" }
             isLoading = false
         }
@@ -248,6 +266,7 @@ fun OperationLogScreen(
                 OperationBatchList(
                     batches = visibleBatches,
                     selectedBatchId = selected?.id,
+                    refreshVersion = batchListRefreshVersion,
                     isLoading = isLoading,
                     onRefresh = ::refresh,
                     onSelected = {
@@ -472,11 +491,18 @@ private fun <T> OperationFilterMenu(
 private fun OperationBatchList(
     batches: List<OperationLogBatch>,
     selectedBatchId: String?,
+    refreshVersion: Long,
     isLoading: Boolean,
     onRefresh: () -> Unit,
     onSelected: (OperationLogBatch) -> Unit,
     modifier: Modifier,
 ) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(refreshVersion) {
+        // 稳定 key 会在首部插入新批次时保留旧行的视觉位置；成功刷新后显式归零，确保“最新记录在前”
+        // 不只是数据顺序正确，而是用户无需向上滚动即可看到并核对最新批次。
+        if (batches.isNotEmpty()) listState.scrollToItem(0)
+    }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -504,7 +530,7 @@ private fun OperationBatchList(
                     Text(if (isLoading) "正在加载同步批次…" else "没有符合条件的同步记录。", color = OperationMuted)
                 }
             } else {
-                LazyColumn(Modifier.fillMaxSize()) {
+                LazyColumn(Modifier.fillMaxSize(), state = listState) {
                     items(batches, key = OperationLogBatch::id) { item ->
                         OperationBatchRow(
                             item = item,
@@ -1126,6 +1152,24 @@ internal fun groupOperationBatches(jobs: List<SyncJobHistoryItem>): List<Operati
         OperationLogBatch(batchId, batchJobs.sortedBy { it.job.createdAt })
     }
     .sortedByDescending(OperationLogBatch::createdAt)
+
+/**
+ * 返回一次刷新完成后应默认选中的最新可见批次。
+ *
+ * 查询和类型/状态筛选属于用户当前页面上下文，刷新不能擅自清空；因此先按既有规则过滤，再选择已经
+ * 按创建时间倒序排列的首项。没有匹配批次时返回 null，右侧详情随之进入空状态。
+ */
+internal fun latestVisibleOperationBatchId(
+    snapshot: OperationsDashboardSnapshot,
+    query: String,
+    artifactType: ArtifactType?,
+    status: SyncJobStatus?,
+): String? = filterOperationBatches(
+    batches = groupOperationBatches(snapshot.recentJobs),
+    query = query,
+    artifactType = artifactType,
+    status = status,
+).firstOrNull()?.id
 
 /**
  * 根据抽屉左边缘的水平拖动距离计算新宽度。

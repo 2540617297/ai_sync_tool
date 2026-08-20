@@ -15,6 +15,7 @@ import com.ttxp.aisync.infrastructure.McpConfigurationParser
 import com.ttxp.aisync.infrastructure.RuleConfigurationParser
 import com.ttxp.aisync.infrastructure.ScanIgnoreRules
 import com.ttxp.aisync.infrastructure.SkillFrontmatterParser
+import com.ttxp.aisync.infrastructure.SkillNamePolicy
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
@@ -222,8 +223,18 @@ class ProjectDiscoveryService(
             else -> emptyMap()
         }
 
+        val artifactName = if (candidate.type == ArtifactType.SKILL) {
+            runCatching { SkillNamePolicy.resolve(metadata, candidate.name) }.getOrElse { error ->
+                // 无效显式 name 不能成为跨项目归并身份；扫描仍保留物理目录供用户定位和修复，中央
+                // 导入边界会再次解析并拒绝，避免一次旧缓存绕过协议安全门。
+                issues += ScanIssue(candidate.descriptorPath ?: candidate.artifactPath, error.message ?: "Skill name 无效")
+                candidate.name
+            }
+        } else {
+            metadata["name"].orEmpty().ifBlank { candidate.name }
+        }
         return DiscoveredArtifact(
-            name = metadata["name"].orEmpty().ifBlank { candidate.name },
+            name = artifactName,
             type = candidate.type,
             tool = candidate.tool,
             scope = ArtifactScope.PROJECT,

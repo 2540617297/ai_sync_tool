@@ -100,7 +100,7 @@ internal fun RecoveryAttentionSection(
 
     SettingsSection(
         title = "恢复关注项",
-        description = "显示处于中间态或需要人工恢复的同步作业。安全恢复只在持久化证据与现场 Hash 可证明时处理；无法证明时保留现场。",
+        description = "显示处于中间态或需要人工恢复的项目作业与用户级操作。安全恢复只处理证据可证明的项目作业；用户级 STARTED 仅提示人工核对。",
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),

@@ -1,6 +1,7 @@
 package com.ttxp.aisync.infrastructure.database
 
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.sql.Connection
 import java.sql.DriverManager
 import kotlin.test.Test
@@ -9,18 +10,18 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/** 验证 1.0.0 正式首版能从单一 V1 基线初始化数据库，并保护已安装脚本的不可变性。 */
+/** 验证正式 V1 基线与后续连续迁移能初始化、升级数据库，并保护已安装脚本的不可变性。 */
 class DatabaseMigrationTest {
     /**
-     * 场景：在完全空白目录首次打开 1.0.0 应用数据库。
-     * 预期：只安装最终 V1；所有业务表和约束完整，且 V1 历史行直接包含 SHA-256。
+     * 场景：在完全空白目录首次打开 1.0.2 应用数据库。
+     * 预期：直接使用 B3 完整基线；所有业务表和约束完整，V1～V3 历史仍连续且包含原迁移 SHA-256。
      */
     @Test
-    fun `initializes complete schema from the single v1 baseline`() {
+    fun `initializes complete schema through the latest migration`() {
         val temp = Files.createTempDirectory("ai-sync-initial-schema-test")
         try {
             val database = SqliteDatabase(temp.resolve("sync.db"))
-            assertEquals(1, database.schemaVersion())
+            assertEquals(3, database.schemaVersion())
             database.connect().use { connection ->
                 val tables = connection.createStatement().use { statement ->
                     statement.executeQuery("SELECT name FROM sqlite_master WHERE type = 'table'").use { result ->
@@ -34,6 +35,7 @@ class DatabaseMigrationTest {
                             "sync_job", "sync_execution", "ai_recognition_run", "recognized_asset",
                             "recognized_asset_member", "recognized_asset_dependency", "project_ai_access_policy",
                             "project_ai_asset_decision", "mcp_removal_audit", "skill_removal_audit",
+                            "user_skill_sync_audit", "user_mcp_sync_audit", "schema_baseline_history",
                         ),
                     ),
                 )
@@ -55,15 +57,233 @@ class DatabaseMigrationTest {
                 )
 
                 val migrationChecksums = connection.createStatement().use { statement ->
-                    statement.executeQuery("SELECT version, checksum FROM schema_history ORDER BY version").use { result ->
+                    statement.executeQuery(
+                        "SELECT version, checksum, introduced_in_app_version, installed_by_app_version, " +
+                            "installation_type FROM schema_history ORDER BY version",
+                    ).use { result ->
                         buildList {
-                            while (result.next()) add(result.getInt("version") to result.getString("checksum"))
+                            while (result.next()) {
+                                add(
+                                    listOf(
+                                        result.getInt("version").toString(),
+                                        result.getString("checksum"),
+                                        result.getString("introduced_in_app_version"),
+                                        result.getString("installed_by_app_version"),
+                                        result.getString("installation_type"),
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
-                assertEquals(1, migrationChecksums.size)
-                assertEquals(1, migrationChecksums.single().first)
-                assertEquals(64, migrationChecksums.single().second.length)
+                assertEquals(listOf("1", "2", "3"), migrationChecksums.map { it[0] })
+                assertTrue(migrationChecksums.all { row -> row[1].length == 64 })
+                assertEquals(listOf("1.0.0", "1.0.2", "1.0.2"), migrationChecksums.map { it[2] })
+                assertTrue(migrationChecksums.all { row -> row[3] == "1.0.2" && row[4] == "BASELINE" })
+                connection.createStatement().use { statement ->
+                    statement.executeQuery("SELECT version, checksum FROM schema_baseline_history").use { result ->
+                        assertTrue(result.next())
+                        assertEquals(3, result.getInt("version"))
+                        assertEquals(64, result.getString("checksum").length)
+                    }
+                }
+            }
+            // 重复启动只能校验同一冻结基线和迁移前缀，不得再次执行 DDL 或增加历史行。
+            val reopened = SqliteDatabase(database.databasePath)
+            reopened.connect().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.executeQuery("SELECT COUNT(*) FROM schema_history").use { result ->
+                        assertTrue(result.next())
+                        assertEquals(3, result.getInt(1))
+                    }
+                    statement.executeQuery("SELECT COUNT(*) FROM schema_baseline_history").use { result ->
+                        assertTrue(result.next())
+                        assertEquals(1, result.getInt(1))
+                    }
+                }
+            }
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：现有 V1.0.1 数据库只安装冻结 V1，随后使用包含 V2/V3 的当前程序打开。
+     * 预期：不使用空库基线，只依次追加用户级 Skill/MCP 审计；V1 实际安装版本不被伪造。
+     */
+    @Test
+    fun `upgrades an installed v1 database by appending user skill sync audit`() {
+        val temp = Files.createTempDirectory("ai-sync-v1-to-v2-test")
+        try {
+            val databasePath = temp.resolve("sync.db")
+            installLegacyV1Database(databasePath)
+
+            val upgraded = SqliteDatabase(databasePath)
+            assertEquals(3, upgraded.schemaVersion())
+            upgraded.connect().use { connection ->
+                val tables = connection.createStatement().use { statement ->
+                    statement.executeQuery("SELECT name FROM sqlite_master WHERE type = 'table'").use { result ->
+                        buildSet { while (result.next()) add(result.getString("name")) }
+                    }
+                }
+                assertTrue("user_skill_sync_audit" in tables)
+                assertTrue("user_mcp_sync_audit" in tables)
+                connection.createStatement().use { statement ->
+                    statement.executeQuery(
+                        "SELECT version, installed_by_app_version, installation_type FROM schema_history ORDER BY version",
+                    ).use { result ->
+                        val rows = buildList {
+                            while (result.next()) {
+                                add(Triple(result.getInt(1), result.getString(2), result.getString(3)))
+                            }
+                        }
+                        assertEquals(
+                            listOf(
+                                // V1.0.1 的旧四列表没有实际安装版本，升级不能凭空猜测；首次发布版本
+                                // 可以由冻结迁移定义可靠回填。
+                                Triple(1, null, "MIGRATION"),
+                                Triple(2, "1.0.2", "MIGRATION"),
+                                Triple(3, "1.0.2", "MIGRATION"),
+                            ),
+                            rows,
+                        )
+                    }
+                    statement.executeQuery(
+                        "SELECT introduced_in_app_version FROM schema_history WHERE version = 1",
+                    ).use { result ->
+                        assertTrue(result.next())
+                        assertEquals("1.0.0", result.getString(1))
+                    }
+                }
+            }
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：开发机或先行安装已经执行 V2，并在 Skill 审计表中保存一条正式记录。
+     * 预期：当前程序只追加 V3，原 V2 行和校验和保持不变，不能因启用 B3 而重建数据库。
+     */
+    @Test
+    fun `upgrades an installed v2 database to v3 without using complete baseline`() {
+        val temp = Files.createTempDirectory("ai-sync-v2-to-v3-test")
+        try {
+            val databasePath = temp.resolve("sync.db")
+            val v2Migrator = DatabaseMigrator(
+                migrations = listOf(
+                    Migration(1, "initial application schema", "/db/migration/V1__initial_schema.sql", "1.0.0"),
+                    Migration(2, "user skill sync audit", "/db/migration/V2__user_skill_sync_audit.sql", "1.0.2"),
+                ),
+                baselines = emptyList(),
+                installedByAppVersion = "1.0.2",
+            )
+            val v2Database = SqliteDatabase(databasePath, v2Migrator)
+            v2Database.connect().use { connection ->
+                connection.prepareStatement(
+                    """
+                    INSERT INTO user_skill_sync_audit(
+                        id, batch_id, artifact_id, active_version_id, skill_name, target_tool, target_path,
+                        operation_type, expected_central_hash, status, created_at
+                    ) VALUES ('keep-v2', 'batch', 'artifact', 'version', 'skill', 'CODEX', 'target',
+                        'CREATE', 'safe-hash', 'SUCCEEDED', '2026-08-20T00:00:00Z')
+                    """.trimIndent(),
+                ).use { statement -> statement.executeUpdate() }
+            }
+
+            val upgraded = SqliteDatabase(databasePath)
+
+            assertEquals(3, upgraded.schemaVersion())
+            upgraded.connect().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.executeQuery("SELECT COUNT(*) FROM user_skill_sync_audit WHERE id = 'keep-v2'").use { result ->
+                        assertTrue(result.next())
+                        assertEquals(1, result.getInt(1))
+                    }
+                    statement.executeQuery("SELECT COUNT(*) FROM user_mcp_sync_audit").use { result ->
+                        assertTrue(result.next())
+                        assertEquals(0, result.getInt(1))
+                    }
+                    statement.executeQuery("SELECT COUNT(*) FROM schema_baseline_history").use { result ->
+                        assertTrue(result.next())
+                        assertEquals(0, result.getInt(1))
+                    }
+                }
+            }
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：同一版本分别通过 B3 完整基线和 V1→V3 连续迁移创建。
+     * 预期：除迁移器历史表外，所有业务表、索引和触发器的最终 SQLite DDL 完全一致。
+     */
+    @Test
+    fun `complete baseline matches incremental migration schema`() {
+        val temp = Files.createTempDirectory("ai-sync-baseline-parity-test")
+        try {
+            val baselineDatabase = SqliteDatabase(temp.resolve("baseline.db"))
+            val incrementalMigrator = DatabaseMigrator(
+                migrations = listOf(
+                    Migration(1, "initial application schema", "/db/migration/V1__initial_schema.sql", "1.0.0"),
+                    Migration(2, "user skill sync audit", "/db/migration/V2__user_skill_sync_audit.sql", "1.0.2"),
+                    Migration(3, "user mcp sync audit", "/db/migration/V3__user_mcp_sync_audit.sql", "1.0.2"),
+                ),
+                baselines = emptyList(),
+                installedByAppVersion = "1.0.2",
+            )
+            val incrementalDatabase = SqliteDatabase(temp.resolve("incremental.db"), incrementalMigrator)
+
+            assertEquals(schemaObjects(incrementalDatabase), schemaObjects(baselineDatabase))
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：V4 在创建一张探针表后遇到 SQL 语法错误。
+     * 预期：整条迁移和历史行同时回滚，数据库继续停留在 V3，不能残留半升级表。
+     */
+    @Test
+    fun `rolls back schema and history when one migration command fails`() {
+        val temp = Files.createTempDirectory("ai-sync-migration-rollback-test")
+        try {
+            val databasePath = temp.resolve("sync.db")
+            SqliteDatabase(databasePath)
+            val failingMigrator = DatabaseMigrator(
+                migrations = listOf(
+                    Migration(1, "initial application schema", "/db/migration/V1__initial_schema.sql", "1.0.0"),
+                    Migration(2, "user skill sync audit", "/db/migration/V2__user_skill_sync_audit.sql", "1.0.2"),
+                    Migration(3, "user mcp sync audit", "/db/migration/V3__user_mcp_sync_audit.sql", "1.0.2"),
+                    Migration(4, "failing test migration", "/db/migration/V4__failing_test_migration.sql", "1.0.2"),
+                ),
+                baselines = listOf(
+                    DatabaseBaseline(
+                        3,
+                        "application 1.0.2 complete schema",
+                        "/db/baseline/B3__app_1_0_2_full_schema.sql",
+                        "1.0.2",
+                    ),
+                ),
+                installedByAppVersion = "1.0.2",
+            )
+
+            assertFailsWith<Exception> { SqliteDatabase(databasePath, failingMigrator) }
+
+            DriverManager.getConnection("jdbc:sqlite:${databasePath.toAbsolutePath().normalize()}").use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.executeQuery("SELECT COALESCE(MAX(version), 0) FROM schema_history").use { result ->
+                        assertTrue(result.next())
+                        assertEquals(3, result.getInt(1))
+                    }
+                    statement.executeQuery(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'migration_transaction_probe'",
+                    ).use { result ->
+                        assertTrue(result.next())
+                        assertEquals(0, result.getInt(1))
+                    }
+                }
             }
         } finally {
             temp.toFile().deleteRecursively()
@@ -149,6 +369,76 @@ class DatabaseMigrationTest {
                 statement.executeQuery("PRAGMA index_info('$escapedName')").use { result ->
                     buildList { while (result.next()) add(result.getString("name")) }
                 }
+            }
+        }
+    }
+
+    /** 读取业务 SQLite 对象的规范 DDL；迁移器自己的历史表由其它断言单独验证。 */
+    private fun schemaObjects(database: SqliteDatabase): List<Triple<String, String, String>> =
+        database.connect().use { connection ->
+            connection.createStatement().use { statement ->
+                statement.executeQuery(
+                    "SELECT type, name, COALESCE(sql, '') AS ddl FROM sqlite_master " +
+                        "WHERE name NOT IN ('schema_history', 'schema_baseline_history') " +
+                        "AND name NOT LIKE 'sqlite_%' ORDER BY type, name",
+                ).use { result ->
+                    buildList {
+                        while (result.next()) {
+                            add(Triple(result.getString("type"), result.getString("name"), result.getString("ddl")))
+                        }
+                    }
+                }
+            }
+        }
+
+    /**
+     * 使用正式 V1 SQL 和当时发布的四列 schema_history 创建真实旧库夹具。
+     *
+     * 不能调用当前 [DatabaseMigrator] 代替，因为当前迁移器会提前创建新版元数据列，无法证明
+     * V1.0.1 用户现场能够原地补列升级。
+     */
+    private fun installLegacyV1Database(databasePath: java.nio.file.Path) {
+        Class.forName("org.sqlite.JDBC")
+        val bytes = javaClass.getResourceAsStream("/db/migration/V1__initial_schema.sql")
+            ?.use { input -> input.readBytes() }
+            ?: error("测试缺少冻结 V1 迁移资源")
+        val checksum = MessageDigest.getInstance("SHA-256")
+            .digest(
+                bytes.toString(Charsets.UTF_8)
+                    .replace("\r\n", "\n")
+                    .replace('\r', '\n')
+                    .toByteArray(Charsets.UTF_8),
+            )
+            .joinToString("") { byte -> "%02x".format(byte) }
+        DriverManager.getConnection("jdbc:sqlite:${databasePath.toAbsolutePath().normalize()}").use { connection ->
+            connection.autoCommit = false
+            try {
+                connection.createStatement().use { statement ->
+                    statement.execute(
+                        "CREATE TABLE schema_history(" +
+                            "version INTEGER PRIMARY KEY, description TEXT NOT NULL, installed_at TEXT NOT NULL, " +
+                            "checksum TEXT NOT NULL)",
+                    )
+                }
+                bytes.toString(Charsets.UTF_8)
+                    .split(';')
+                    .map(String::trim)
+                    .filter(String::isNotEmpty)
+                    .forEach { command ->
+                        connection.createStatement().use { statement -> statement.execute(command) }
+                    }
+                connection.prepareStatement(
+                    "INSERT INTO schema_history(version, description, installed_at, checksum) VALUES (1, ?, ?, ?)",
+                ).use { statement ->
+                    statement.setString(1, "initial application schema")
+                    statement.setString(2, "2026-08-01T00:00:00Z")
+                    statement.setString(3, checksum)
+                    statement.executeUpdate()
+                }
+                connection.commit()
+            } catch (error: Exception) {
+                connection.rollback()
+                throw error
             }
         }
     }

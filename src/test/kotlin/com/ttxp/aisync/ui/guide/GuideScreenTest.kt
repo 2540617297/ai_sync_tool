@@ -62,20 +62,25 @@ class GuideScreenTest {
     }
 
     /**
-     * 场景：用户在 V1.0.1 安装包中打开“指南 → 更新日志”。
-     * 预期：摘要覆盖本次 envFile、MCP 来源刷新、项目登记确认、编排清理和 Rule 引用修复，且明确
-     * 本次没有数据库迁移；不能继续展示 V1.0.0 初版说明。
+     * 场景：用户在 V1.0.2 安装包中打开“指南 → 更新日志”。
+     * 预期：摘要覆盖 Skill 逻辑名称、异常隔离、异步联动、用户级快捷目标和事务式编排清理，且明确
+     * 用户级 Skill/MCP 审计和 B3/V2/V3 升级语义；不能继续展示上一版本的 envFile 专项摘要。
      */
     @Test
-    fun `v1 0 1 release notes describe the current package changes`() {
+    fun `v1 0 2 release notes describe the current package changes`() {
         val notes = guideReleaseNotes.joinToString("\n")
 
-        assertTrue(notes.contains("envFile"))
-        assertTrue(notes.contains("项目发现"))
-        assertTrue(notes.contains("二次确认"))
+        assertTrue(notes.contains("SKILL.md name"))
+        assertTrue(notes.contains("局部隔离"))
+        assertTrue(notes.contains("用户级扫描"))
+        assertTrue(notes.contains("用户级 Skill 目标"))
         assertTrue(notes.contains("清空编排"))
-        assertTrue(notes.contains("AGENTS.md"))
-        assertTrue(notes.contains("不修改数据库结构"))
-        assertTrue(!notes.contains("1.0.0 正式初版"))
+        assertTrue(notes.contains("撤销失败"))
+        assertTrue(notes.contains("Skill 与 MCP"))
+        assertTrue(notes.contains("不保存配置正文"))
+        assertTrue(notes.contains("V2/V3"))
+        assertTrue(notes.contains("B3"))
+        assertTrue(notes.contains("V1.0.1"))
+        assertTrue(!notes.contains("envFile"))
     }
 }

@@ -1,6 +1,7 @@
 package com.ttxp.aisync.ui.operations
 
 import com.ttxp.aisync.domain.ArtifactType
+import com.ttxp.aisync.domain.OperationsDashboardSnapshot
 import com.ttxp.aisync.domain.RuleTargetManagementMode
 import com.ttxp.aisync.domain.SyncExecutionRecord
 import com.ttxp.aisync.domain.SyncExecutionStage
@@ -21,6 +22,44 @@ import kotlin.test.assertEquals
  * 意外扩大到同步执行边界。
  */
 class OperationLogPresentationTest {
+    /**
+     * 场景：刷新前选中过去批次，刷新快照在首部增加一个用户级 Skill 同步批次。
+     * 预期：默认选择切到最新可见批次；现有类型筛选继续生效，没有匹配项时清空选择。
+     */
+    @Test
+    fun selectsNewestVisibleBatchAfterRefresh() {
+        val older = historyItem(
+            jobId = "older",
+            projectName = "service-a",
+            artifactType = ArtifactType.MCP,
+            status = SyncJobStatus.SUCCEEDED,
+            operations = listOf(operation("older-op", "docs", ".cursor/mcp.json", SyncOperationType.UPDATE)),
+            createdAt = Instant.parse("2026-08-20T05:56:00Z"),
+        )
+        val newest = historyItem(
+            jobId = "newest",
+            projectName = "当前用户环境",
+            artifactType = ArtifactType.SKILL,
+            status = SyncJobStatus.SUCCEEDED,
+            operations = listOf(operation("newest-op", "review", ".codex/skills/review", SyncOperationType.CONFLICT)),
+            createdAt = Instant.parse("2026-08-20T06:04:00Z"),
+        )
+        val snapshot = OperationsDashboardSnapshot(
+            recentJobs = listOf(older, newest),
+            attentionJobs = emptyList(),
+            operationLogs = emptyList(),
+            dataDirectory = Path.of("D:/data"),
+            databasePath = Path.of("D:/data/sync.db"),
+            backupsDirectory = Path.of("D:/data/backups"),
+            loadedAt = Instant.parse("2026-08-20T06:04:01Z"),
+        )
+
+        assertEquals("newest", latestVisibleOperationBatchId(snapshot, "", null, null))
+        assertEquals("older", latestVisibleOperationBatchId(snapshot, "", ArtifactType.MCP, null))
+        assertEquals(null, latestVisibleOperationBatchId(snapshot, "not-found", null, null))
+        assertEquals(listOf("newest", "older"), groupOperationBatches(snapshot.recentJobs).map { it.id })
+    }
+
     /**
      * 场景：抽屉打开后通过侧栏离开操作日志，保留页面被约束为 0×0。
      * 预期：非活动或零尺寸页面都禁止组合抽屉；只有活动、正尺寸且存在选中批次时才允许展示。
@@ -310,6 +349,7 @@ class OperationLogPresentationTest {
         artifactType: ArtifactType,
         status: SyncJobStatus,
         operations: List<SyncExecutionRecord>,
+        createdAt: Instant = Instant.parse("2026-07-22T06:00:00Z"),
     ): SyncJobHistoryItem = SyncJobHistoryItem(
         job = SyncJob(
             id = jobId,
@@ -318,8 +358,8 @@ class OperationLogPresentationTest {
             projectName = projectName,
             planId = "plan-$jobId",
             status = status,
-            createdAt = Instant.parse("2026-07-22T06:00:00Z"),
-            completedAt = Instant.parse("2026-07-22T06:00:02Z"),
+            createdAt = createdAt,
+            completedAt = createdAt.plusSeconds(2),
             errorMessage = if (status == SyncJobStatus.FAILED) "作业失败" else null,
             artifactType = artifactType,
         ),

@@ -36,6 +36,7 @@ import com.ttxp.aisync.infrastructure.McpConfigurationParser
 import com.ttxp.aisync.infrastructure.RuleConfigurationParser
 import com.ttxp.aisync.infrastructure.ScanIgnoreRules
 import com.ttxp.aisync.infrastructure.SkillFrontmatterParser
+import com.ttxp.aisync.infrastructure.SkillNamePolicy
 import com.ttxp.aisync.infrastructure.SkillExternalDependencyCodec
 import com.ttxp.aisync.infrastructure.SkillExternalDependencyPolicy
 import com.ttxp.aisync.infrastructure.database.AiRecognitionRepository
@@ -938,7 +939,7 @@ class ProjectAiRecognitionService(
             type = ArtifactType.SKILL,
             tool = tool,
             path = root,
-            name = metadata["name"].orEmpty().ifBlank { asset.name },
+            name = SkillNamePolicy.resolve(metadata, asset.name),
             metadata = metadata + mapOf(
                 SkillExternalDependencyCodec.SOURCE_ROOT_HASH_METADATA_KEY to sourceRootHash,
                 SkillExternalDependencyCodec.METADATA_KEY to skillDependencyCodec.encode(asset.externalDependencies),

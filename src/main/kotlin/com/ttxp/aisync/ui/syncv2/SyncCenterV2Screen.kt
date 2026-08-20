@@ -43,6 +43,7 @@ import com.ttxp.aisync.domain.SyncExecutionApproval
 import com.ttxp.aisync.domain.SyncExecutionStage
 import com.ttxp.aisync.domain.SyncPlan
 import com.ttxp.aisync.domain.SyncCenterTab
+import com.ttxp.aisync.domain.SyncState
 import com.ttxp.aisync.domain.ToolType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -84,6 +85,85 @@ internal data class ArtifactFocusAfterRefresh(
     val artifactType: ArtifactType,
     val projectId: String? = null,
 )
+
+/**
+ * 制品库快捷同步所需的用户级目标存在性检查结果。
+ *
+ * 该结果只决定同步中心是否预选“当前用户”及其工具，不构成写入授权。Skill 通过用户级专用规划器
+ * 实时校验标准目标目录，MCP 通过单 Server 状态检查验证精确名称；任一工具读取失败时保留其它工具
+ * 的有效结论，并用 [warning] 提醒用户手动复核，避免一次局部权限问题清空全部可证明目标。
+ *
+ * @property existingTools 已证明存在当前中央制品目标的工具集合；内容可以一致或不同。
+ * @property warning 不含文件正文、密钥或原始异常的可选安全提示。
+ */
+private data class UserTargetNavigationInspection(
+    val existingTools: Set<ToolType>,
+    val warning: String? = null,
+)
+
+/**
+ * 只读检查一次制品库快捷跳转关联的用户级目标。
+ *
+ * @param service 中央制品到用户级目标的专用规划/检查服务；方法不会调用执行入口。
+ * @param request 已携带稳定中央 ID 和协议类型的导航请求。
+ * @return 已存在工具及安全警告；Rule 当前无统一用户级写入协议，固定返回空集合。
+ * 失败条件：单工具路径不可读或中央快照异常时降级为 [UserTargetNavigationInspection.warning]，不会
+ * 抛出原始读取异常。副作用：只读取中央快照与用户级标准路径，不写用户文件、订阅或扫描缓存；
+ * 应在 IO 线程调用。
+ */
+private fun inspectNavigationUserTargets(
+    service: CentralUserConfigurationSyncService,
+    request: ArtifactFocusAfterRefresh,
+): UserTargetNavigationInspection = when (request.artifactType) {
+    ArtifactType.SKILL -> {
+        val existingTools = linkedSetOf<ToolType>()
+        var failedToolCount = 0
+        ToolType.entries.forEach { tool ->
+            runCatching { service.plan(request.artifactId, ArtifactType.SKILL, tool) }
+                .onSuccess { plan ->
+                    // MISSING 是唯一可证明目标不存在的状态；IN_SYNC 与 UNMANAGED 都表示用户目录
+                    // 已有真实 Skill，应带入编排供用户决定保持不变或接管更新。
+                    if (plan.state != SyncState.MISSING && plan.executionSupported) existingTools += tool
+                }
+                .onFailure {
+                    // 单工具目标异常不得阻断其它独立目录的判断；原始异常可能含路径细节，界面只报数量。
+                    failedToolCount += 1
+                }
+        }
+        UserTargetNavigationInspection(
+            existingTools = existingTools,
+            warning = if (failedToolCount > 0) {
+                "有 $failedToolCount 个用户级 Skill 目标无法安全检查，请手动复核同步目标。"
+            } else {
+                null
+            },
+        )
+    }
+
+    ArtifactType.MCP -> runCatching { service.inspectMcpUserSyncStates() }
+        .fold(
+            onSuccess = { snapshot ->
+                val existingTools = snapshot.statesByArtifact[request.artifactId]
+                    .orEmpty()
+                    .filterValues { state ->
+                        state == CentralUserMcpSyncState.SYNCED || state == CentralUserMcpSyncState.DIFFERENT
+                    }
+                    .keys
+                UserTargetNavigationInspection(
+                    existingTools = existingTools,
+                    warning = snapshot.warnings.takeIf(List<String>::isNotEmpty)?.joinToString("；"),
+                )
+            },
+            onFailure = {
+                UserTargetNavigationInspection(
+                    existingTools = emptySet(),
+                    warning = "用户级 MCP 状态读取失败，本次仅按已有项目订阅初始化编排。",
+                )
+            },
+        )
+
+    ArtifactType.RULE -> UserTargetNavigationInspection(emptySet())
+}
 
 /**
  * 一条已经完成自身提交或回滚后的隔离执行失败。
@@ -329,18 +409,15 @@ internal fun SyncCenterV2Screen(
                         inspectLiveState = inspectLiveState,
                     )
                     /*
-                     * 只有制品库快捷定位 MCP 时才读取用户级三工具状态。普通页面刷新不需要这次额外
-                     * 文件访问；检查失败也不能让项目/订阅快照整体失败，因此保留独立 Result 交给
-                     * 成功回调降级为“仅按项目证据初始化”。
+                     * 制品库快捷定位 Skill/MCP 时同步检查用户级三工具目标。普通刷新不增加文件访问；
+                     * 检查结果只初始化编排，真正生成和执行计划时仍由用户级服务重新规划并复核 Hash。
                      */
-                    val userMcpInspection = if (focusAfterRefresh?.artifactType == ArtifactType.MCP) {
-                        runCatching { centralUserSyncService.inspectMcpUserSyncStates() }
-                    } else {
-                        null
+                    val userTargetInspection = focusAfterRefresh?.let { request ->
+                        inspectNavigationUserTargets(centralUserSyncService, request)
                     }
-                    loaded to userMcpInspection
+                    loaded to userTargetInspection
                 }
-            }.onSuccess { (loadedSnapshot, userMcpInspection) ->
+            }.onSuccess { (loadedSnapshot, userTargetInspection) ->
                 /*
                  * 仅重读元数据时保留本会话最近一次明确检查得到的状态，但只保留仍然存在的订阅。
                  * 这样页面往返不会重复 Hash，也不会把已删除订阅的旧状态挂到新数据上；从未检查过
@@ -404,20 +481,11 @@ internal fun SyncCenterV2Screen(
                         selectSyncCenterTab(SyncCenterV2Mode.DRAG_ORCHESTRATION)
                         focusedArtifactId = requested.id
                         /*
-                         * SYNCED 与 DIFFERENT 都证明用户配置中存在精确同名 Server；差异只影响后续
-                         * 计划是否要求接管，不应让现有作用域从拖拽编排中消失。UNAVAILABLE 不能被
-                         * 猜测为存在，NOT_SYNCED/INACTIVE 则明确不进入自动范围。
+                         * Skill 的 IN_SYNC/UNMANAGED 与 MCP 的 SYNCED/DIFFERENT 都证明用户目标真实
+                         * 存在；内容差异只影响后续计划是否要求接管，不应让既有作用域从编排中消失。
+                         * 缺失、停用或无法判断的目标不能被猜测为存在。
                          */
-                        val existingUserTools = userMcpInspection
-                            ?.getOrNull()
-                            ?.statesByArtifact
-                            ?.get(requested.id)
-                            .orEmpty()
-                            .filterValues { state ->
-                                state == CentralUserMcpSyncState.SYNCED ||
-                                    state == CentralUserMcpSyncState.DIFFERENT
-                            }
-                            .keys
+                        val existingUserTools = userTargetInspection?.existingTools.orEmpty()
                         val freshDraft = freshArtifactNavigationDraft(
                             snapshot = loaded,
                             artifact = requested,
@@ -443,9 +511,7 @@ internal fun SyncCenterV2Screen(
                                     append("。")
                                 }
                             }
-                        userMcpInspection?.exceptionOrNull()?.let {
-                            errorMessage = "用户级 MCP 状态读取失败，本次仅按已有项目订阅初始化编排。"
-                        }
+                        userTargetInspection?.warning?.let { warning -> errorMessage = warning }
                     }
                     // 只有加载成功后才能确认请求有效或失效；加载失败时保留请求，用户重新进入页面可重试。
                     onArtifactRequestConsumed()
@@ -903,6 +969,7 @@ internal fun SyncCenterV2Screen(
                         centralUserSyncService.execute(
                             approvedPlan = plan,
                             allowUnmanagedOverwrite = prepared.allowUserUnmanagedOverwrite,
+                            batchId = operationBatchId,
                         )
                     }.onSuccess { result ->
                         successfulItemCount += 1
@@ -1241,16 +1308,21 @@ internal fun SyncCenterV2Screen(
                     },
                     onClearAssignments = {
                         val userDraftExisted = userDragAssignments.isNotEmpty()
-                        userDragAssignments = emptyList()
                         discardDragAssignments(
                             assignmentsToDiscard = dragAssignments,
                             successMessage = if (userDraftExisted) {
-                                "已清空同步目标中的项目及项目/用户级编排；本次新建的临时订阅已全部撤销。"
+                                "已清空全部同步目标及项目/用户级编排；本次新建的临时订阅已全部撤销。"
                             } else {
-                                "已清空目标项目与编排；本次新建的临时订阅已全部撤销。"
+                                "已清空全部同步目标与编排；本次新建的临时订阅已全部撤销。"
                             },
-                            // 必须等临时订阅全部撤销成功后再移除项目目标；失败时保留选择供用户核对和重试。
-                            afterSuccess = { selectedDragProjectIds = emptySet() },
+                            // 必须等临时订阅全部撤销成功后再移除项目和当前用户目标；失败时保留目标供核对。
+                            afterSuccess = {
+                                // 用户级草稿本身不创建订阅，但必须与项目草稿作为同一次界面事务提交；
+                                // 提前清空会在项目临时订阅撤销失败时留下无法恢复的半清理状态。
+                                userDragAssignments = emptyList()
+                                selectedDragProjectIds = emptySet()
+                                dragUserTargetSelected = false
+                            },
                         )
                     },
                     onRefresh = {

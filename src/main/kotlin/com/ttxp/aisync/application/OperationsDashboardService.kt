@@ -7,6 +7,10 @@ import com.ttxp.aisync.domain.McpRemovalAuditRecord
 import com.ttxp.aisync.domain.McpRemovalAuditStatus
 import com.ttxp.aisync.domain.SkillRemovalAuditRecord
 import com.ttxp.aisync.domain.SkillRemovalAuditStatus
+import com.ttxp.aisync.domain.UserSkillSyncAuditRecord
+import com.ttxp.aisync.domain.UserSkillSyncAuditStatus
+import com.ttxp.aisync.domain.UserMcpSyncAuditRecord
+import com.ttxp.aisync.domain.UserMcpSyncAuditStatus
 import com.ttxp.aisync.domain.RecoveryRunSummary
 import com.ttxp.aisync.domain.RecoveryAttentionSnapshot
 import com.ttxp.aisync.domain.SyncExecutionResult
@@ -24,7 +28,11 @@ import com.ttxp.aisync.infrastructure.database.SqliteMcpRemovalAuditRepository
 import com.ttxp.aisync.infrastructure.database.SkillRemovalAuditRepository
 import com.ttxp.aisync.infrastructure.database.SqliteSkillRemovalAuditRepository
 import com.ttxp.aisync.infrastructure.database.SqliteSyncExecutionRepository
+import com.ttxp.aisync.infrastructure.database.SqliteUserSkillSyncAuditRepository
 import com.ttxp.aisync.infrastructure.database.SyncExecutionRepository
+import com.ttxp.aisync.infrastructure.database.UserSkillSyncAuditRepository
+import com.ttxp.aisync.infrastructure.database.SqliteUserMcpSyncAuditRepository
+import com.ttxp.aisync.infrastructure.database.UserMcpSyncAuditRepository
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
@@ -74,6 +82,8 @@ class OperationsDashboardService(
     private val historyRollbackService: OperationHistoryRollbackService,
     private val mcpRemovalAuditRepository: McpRemovalAuditRepository = McpRemovalAuditRepository.NONE,
     private val skillRemovalAuditRepository: SkillRemovalAuditRepository = SkillRemovalAuditRepository.NONE,
+    private val userSkillSyncAuditRepository: UserSkillSyncAuditRepository = UserSkillSyncAuditRepository.NONE,
+    private val userMcpSyncAuditRepository: UserMcpSyncAuditRepository = UserMcpSyncAuditRepository.NONE,
     private val folderOpener: LocalFolderOpener = LocalFolderOpener(),
     private val backupRoot: Path = AppPaths.backupsDirectory(),
     private val now: () -> Instant = Instant::now,
@@ -91,10 +101,25 @@ class OperationsDashboardService(
         val syncHistory = executionRepository.listRecentJobs(historyLimit).map(::loadHistoryItem)
         val removalHistory = mcpRemovalAuditRepository.listRecent(historyLimit).map(::toHistoryItem)
         val skillRemovalHistory = skillRemovalAuditRepository.listRecent(historyLimit).map(::toHistoryItem)
-        val recent = (syncHistory + removalHistory + skillRemovalHistory)
+        // 用户级审计必须先以“批次”为单位限流，再加载整批操作。若先 listRecent(historyLimit) 后分组，
+        // 单批超过上限时，较早的 FAILED/STARTED 会被截掉，进而把不完整批次误报为成功。
+        val userSkillHistory = loadRecentUserSkillHistory(historyLimit)
+        val userMcpHistory = loadRecentUserMcpHistory(historyLimit)
+        val userAttention = loadUserAuditAttention()
+        val recentCandidates = syncHistory + removalHistory + skillRemovalHistory + userSkillHistory + userMcpHistory
+        // 未完成用户级操作属于比普通终态历史更重要的人工核对证据。先为它们保留展示名额，再统一按
+        // 时间排序；这样即使随后产生大量成功批次，旧 STARTED 仍不会从操作日志中静默消失。
+        val attentionIds = userAttention.mapTo(mutableSetOf()) { item -> item.job.id }
+        val terminalHistoryLimit = (historyLimit - userAttention.size).coerceAtLeast(0)
+        val recentTerminalHistory = recentCandidates
+            .filterNot { item -> item.job.id in attentionIds }
             .sortedByDescending { it.job.createdAt }
-            .take(historyLimit)
-        val attention = executionRepository.listAttentionJobs(MAX_JOB_LIMIT).map(::loadHistoryItem)
+            .take(terminalHistoryLimit)
+        val recent = (userAttention.take(historyLimit) + recentTerminalHistory)
+            .sortedByDescending { it.job.createdAt }
+        val attention = (executionRepository.listAttentionJobs(MAX_JOB_LIMIT).map(::loadHistoryItem) + userAttention)
+            .distinctBy { item -> item.job.id }
+            .sortedBy { item -> item.job.createdAt }
         return OperationsDashboardSnapshot(
             recentJobs = recent,
             attentionJobs = attention,
@@ -112,10 +137,44 @@ class OperationsDashboardService(
      * @return 中间态及 `RECOVERY_REQUIRED` 作业的安全摘要；不包含项目配置正文、密钥或普通历史。
      * @throws RuntimeException SQLite 查询或单个作业明细读取失败时向上传递，由设置页保留旧快照。
      */
-    fun loadRecoveryAttention(): RecoveryAttentionSnapshot = RecoveryAttentionSnapshot(
-        attentionJobs = executionRepository.listAttentionJobs(MAX_JOB_LIMIT).map(::loadHistoryItem),
-        loadedAt = now(),
-    )
+    fun loadRecoveryAttention(): RecoveryAttentionSnapshot {
+        val attention = executionRepository.listAttentionJobs(MAX_JOB_LIMIT).map(::loadHistoryItem) +
+            loadUserAuditAttention()
+        return RecoveryAttentionSnapshot(
+            // 项目恢复作业与用户级人工核对项共享展示模型，但后者没有项目恢复授权，只会显示
+            // RECOVERY_REQUIRED。按最早时间排序便于优先处理滞留最久的中断记录。
+            attentionJobs = attention.distinctBy { item -> item.job.id }.sortedBy { item -> item.job.createdAt },
+            loadedAt = now(),
+        )
+    }
+
+    /** 按最近批次身份加载每个用户级 Skill 批次的全部操作，避免记录级 LIMIT 切断批次。 */
+    private fun loadRecentUserSkillHistory(limit: Int): List<SyncJobHistoryItem> =
+        userSkillSyncAuditRepository.listRecentBatchIds(limit).map { batchId ->
+            toUserSkillHistoryItem(userSkillSyncAuditRepository.listByBatchId(batchId))
+        }
+
+    /** 按最近批次身份加载每个用户级 MCP 批次的全部安全审计元数据。 */
+    private fun loadRecentUserMcpHistory(limit: Int): List<SyncJobHistoryItem> =
+        userMcpSyncAuditRepository.listRecentBatchIds(limit).map { batchId ->
+            toUserMcpHistoryItem(userMcpSyncAuditRepository.listByBatchId(batchId))
+        }
+
+    /**
+     * 加载用户级 Skill/MCP 中仍含 STARTED 的完整批次，投影为只读人工关注项。
+     *
+     * 这里不调用三类项目恢复器，也不尝试根据目标 Hash 猜测终态；用户级 MCP 本就不持久化敏感 Hash，
+     * 因此只能提醒用户核对目标和备份。每种协议最多读取 [MAX_JOB_LIMIT] 个批次，避免无界占用内存。
+     */
+    private fun loadUserAuditAttention(): List<SyncJobHistoryItem> {
+        val userSkillAttention = userSkillSyncAuditRepository.listStartedBatchIds(MAX_JOB_LIMIT).map { batchId ->
+            toUserSkillHistoryItem(userSkillSyncAuditRepository.listByBatchId(batchId))
+        }.filter { item -> item.job.status == SyncJobStatus.RECOVERY_REQUIRED }
+        val userMcpAttention = userMcpSyncAuditRepository.listStartedBatchIds(MAX_JOB_LIMIT).map { batchId ->
+            toUserMcpHistoryItem(userMcpSyncAuditRepository.listByBatchId(batchId))
+        }.filter { item -> item.job.status == SyncJobStatus.RECOVERY_REQUIRED }
+        return (userSkillAttention + userMcpAttention).sortedBy { item -> item.job.createdAt }
+    }
 
     /** 把作业头与按执行顺序保存的操作日志组合成界面模型。 */
     private fun loadHistoryItem(job: com.ttxp.aisync.domain.SyncJob): SyncJobHistoryItem {
@@ -238,6 +297,140 @@ class OperationsDashboardService(
         return SyncJobHistoryItem(job, listOf(operation))
     }
 
+    /**
+     * 将同一确认批次的用户级 Skill 同步审计投影为只读作业视图。
+     *
+     * 该视图不会获得项目同步的恢复或历史回滚资格；STARTED 仅提示人工核对。一个批次中任一记录
+     * 未结束时批次为 RECOVERY_REQUIRED，其次任一失败则为 FAILED，全部成功才为 SUCCEEDED。
+     */
+    private fun toUserSkillHistoryItem(records: List<UserSkillSyncAuditRecord>): SyncJobHistoryItem {
+        require(records.isNotEmpty()) { "用户级 Skill 同步审计批次不能为空" }
+        val batchId = records.first().batchId
+        require(records.all { record -> record.batchId == batchId }) { "用户级 Skill 同步审计批次身份不一致" }
+        val jobStatus = when {
+            records.any { it.status == UserSkillSyncAuditStatus.STARTED } -> SyncJobStatus.RECOVERY_REQUIRED
+            records.any { it.status == UserSkillSyncAuditStatus.FAILED } -> SyncJobStatus.FAILED
+            else -> SyncJobStatus.SUCCEEDED
+        }
+        val incompleteMessage = if (jobStatus == SyncJobStatus.RECOVERY_REQUIRED) {
+            "用户级 Skill 同步审计未全部进入终态，请核对目标目录与备份目录。"
+        } else {
+            records.firstOrNull { it.errorMessage != null }?.errorMessage
+        }
+        val job = com.ttxp.aisync.domain.SyncJob(
+            // 同一混合确认可同时包含用户级 Skill 和 MCP；作业投影 ID 必须带协议后缀，避免详情
+            // LazyColumn 的稳定 key 冲突，batchId 仍保持原值用于一级聚合。
+            id = "$batchId:user-skill",
+            batchId = batchId,
+            projectId = USER_ENVIRONMENT_ID,
+            projectName = USER_ENVIRONMENT_NAME,
+            planId = USER_SKILL_SYNC_PLAN_ID,
+            status = jobStatus,
+            createdAt = records.minOf(UserSkillSyncAuditRecord::createdAt),
+            completedAt = records.mapNotNull(UserSkillSyncAuditRecord::completedAt).maxOrNull()
+                .takeIf { jobStatus != SyncJobStatus.RECOVERY_REQUIRED },
+            errorMessage = incompleteMessage,
+            artifactType = com.ttxp.aisync.domain.ArtifactType.SKILL,
+        )
+        val operations = records.map { audit ->
+            val stage = when (audit.status) {
+                UserSkillSyncAuditStatus.STARTED -> SyncExecutionStage.RECOVERY_REQUIRED
+                UserSkillSyncAuditStatus.SUCCEEDED ->
+                    if (audit.operationType == com.ttxp.aisync.domain.SyncOperationType.NO_CHANGE) {
+                        SyncExecutionStage.SKIPPED
+                    } else {
+                        SyncExecutionStage.SUCCEEDED
+                    }
+                UserSkillSyncAuditStatus.FAILED -> SyncExecutionStage.FAILED
+            }
+            SyncExecutionRecord(
+                id = audit.id,
+                jobId = job.id,
+                subscriptionId = "user-skill-sync-audit:${audit.id}",
+                artifactName = audit.skillName,
+                activeVersionId = audit.activeVersionId,
+                operationType = audit.operationType,
+                targetPath = audit.targetPath,
+                expectedCentralHash = audit.expectedCentralHash,
+                expectedTargetHash = audit.expectedTargetHash,
+                stage = stage,
+                backupPath = audit.backupPath,
+                rollbackPath = null,
+                stagingPath = null,
+                actualTargetHash = audit.actualTargetHash,
+                errorMessage = audit.errorMessage,
+                rollbackMetadataCaptured = false,
+            )
+        }
+        return SyncJobHistoryItem(job, operations)
+    }
+
+    /**
+     * 将同一确认批次的用户级 MCP 审计投影为只读作业视图。
+     *
+     * 投影不伪造项目订阅、文件 Hash 或恢复资格；MCP 配置可能携带 Literal 密钥，因此 Hash 字段只放
+     * 固定安全占位，并在时间线中明确显示“未持久化”。STARTED 只要求人工核对目标与备份。
+     */
+    private fun toUserMcpHistoryItem(records: List<UserMcpSyncAuditRecord>): SyncJobHistoryItem {
+        require(records.isNotEmpty()) { "用户级 MCP 同步审计批次不能为空" }
+        val batchId = records.first().batchId
+        require(records.all { record -> record.batchId == batchId }) { "用户级 MCP 同步审计批次身份不一致" }
+        val jobStatus = when {
+            records.any { it.status == UserMcpSyncAuditStatus.STARTED } -> SyncJobStatus.RECOVERY_REQUIRED
+            records.any { it.status == UserMcpSyncAuditStatus.FAILED } -> SyncJobStatus.FAILED
+            else -> SyncJobStatus.SUCCEEDED
+        }
+        val incompleteMessage = if (jobStatus == SyncJobStatus.RECOVERY_REQUIRED) {
+            "用户级 MCP 同步审计未全部进入终态，请核对目标共享配置与备份目录。"
+        } else {
+            records.firstOrNull { it.errorMessage != null }?.errorMessage
+        }
+        val job = com.ttxp.aisync.domain.SyncJob(
+            id = "$batchId:user-mcp",
+            batchId = batchId,
+            projectId = USER_ENVIRONMENT_ID,
+            projectName = USER_ENVIRONMENT_NAME,
+            planId = USER_MCP_SYNC_PLAN_ID,
+            status = jobStatus,
+            createdAt = records.minOf(UserMcpSyncAuditRecord::createdAt),
+            completedAt = records.mapNotNull(UserMcpSyncAuditRecord::completedAt).maxOrNull()
+                .takeIf { jobStatus != SyncJobStatus.RECOVERY_REQUIRED },
+            errorMessage = incompleteMessage,
+            artifactType = com.ttxp.aisync.domain.ArtifactType.MCP,
+        )
+        val operations = records.map { audit ->
+            val stage = when (audit.status) {
+                UserMcpSyncAuditStatus.STARTED -> SyncExecutionStage.RECOVERY_REQUIRED
+                UserMcpSyncAuditStatus.SUCCEEDED ->
+                    if (audit.operationType == com.ttxp.aisync.domain.SyncOperationType.NO_CHANGE) {
+                        SyncExecutionStage.SKIPPED
+                    } else {
+                        SyncExecutionStage.SUCCEEDED
+                    }
+                UserMcpSyncAuditStatus.FAILED -> SyncExecutionStage.FAILED
+            }
+            SyncExecutionRecord(
+                id = audit.id,
+                jobId = job.id,
+                subscriptionId = "user-mcp-sync-audit:${audit.id}",
+                artifactName = audit.serverName,
+                activeVersionId = audit.activeVersionId ?: "user-tool:${audit.sourceTool?.name ?: "unknown"}",
+                operationType = audit.operationType,
+                targetPath = audit.targetPath,
+                expectedCentralHash = USER_MCP_HASH_NOT_PERSISTED,
+                expectedTargetHash = null,
+                stage = stage,
+                backupPath = audit.backupPath,
+                rollbackPath = null,
+                stagingPath = null,
+                actualTargetHash = null,
+                errorMessage = audit.errorMessage,
+                rollbackMetadataCaptured = false,
+            )
+        }
+        return SyncJobHistoryItem(job, operations)
+    }
+
     /** 把作业级和操作级持久化状态展开成统一日志条目，供 UI 按时间线排障。 */
     private fun toOperationLogs(item: SyncJobHistoryItem): List<OperationLogEntry> {
         val job = item.job
@@ -246,6 +439,8 @@ class OperationsDashboardService(
         val actionLabel = when {
             job.planId.startsWith("skill-removal:") -> "移除 Skill"
             job.planId.startsWith("mcp-removal:") -> "移除 MCP"
+            job.planId == USER_SKILL_SYNC_PLAN_ID -> "同步用户级 Skill"
+            job.planId == USER_MCP_SYNC_PLAN_ID -> "同步用户级 MCP"
             else -> "同步 ${job.artifactType.displayName}"
         }
         val start = OperationLogEntry(
@@ -287,7 +482,11 @@ class OperationsDashboardService(
         val details = buildList {
             add("操作：$operationType")
             add("阶段：$stage")
-            add("中央 Hash：${expectedCentralHash.take(HASH_PREFIX_LENGTH)}")
+            if (subscriptionId.startsWith("user-mcp-sync-audit:")) {
+                add("Hash：未持久化（用户级 MCP 密钥安全）")
+            } else {
+                add("中央 Hash：${expectedCentralHash.take(HASH_PREFIX_LENGTH)}")
+            }
             expectedTargetHash?.let { add("预期目标 Hash：${it.take(HASH_PREFIX_LENGTH)}") }
             actualTargetHash?.let { add("实际目标 Hash：${it.take(HASH_PREFIX_LENGTH)}") }
             expectedContainerHash?.let { add("预期容器 Hash：${it.take(HASH_PREFIX_LENGTH)}") }
@@ -336,7 +535,7 @@ class OperationsDashboardService(
             }
         }
         val manualCount = executionRepository.listAttentionJobs(MAX_JOB_LIMIT)
-            .count { it.status == SyncJobStatus.RECOVERY_REQUIRED }
+            .count { it.status == SyncJobStatus.RECOVERY_REQUIRED } + loadUserAuditAttention().size
         if (results.isEmpty() && messages.isEmpty()) messages += "没有发现可自动处理的中断作业。"
         if (manualCount > 0) messages += "仍有 $manualCount 个作业需要人工恢复，请保留现场并查看操作明细。"
         return RecoveryRunSummary(
@@ -406,6 +605,26 @@ class OperationsDashboardService(
      * 任何分支都不会把用户输入或被篡改的数据库路径直接作为可打开目录。
      */
     fun openBatchBackupDirectory(batchId: String): Path {
+        val userMcpSyncRecords = userMcpSyncAuditRepository.listByBatchId(batchId)
+        val userMcpSyncBackups = userMcpSyncRecords.mapNotNull(UserMcpSyncAuditRecord::backupPath)
+        if (userMcpSyncBackups.isNotEmpty()) {
+            val batchDirectory = SyncBackupLayout.batchDirectory(backupRoot, batchId)
+            userMcpSyncBackups.forEach { backup -> validateMcpRemovalBackupFile(batchDirectory, backup) }
+            require(Files.isDirectory(batchDirectory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                "用户级 MCP 同步备份批次目录不存在：$batchDirectory"
+            }
+            return folderOpener.openFolderFor(batchDirectory)
+        }
+        val userSkillSyncRecords = userSkillSyncAuditRepository.listByBatchId(batchId)
+        val userSkillSyncBackups = userSkillSyncRecords.mapNotNull(UserSkillSyncAuditRecord::backupPath)
+        if (userSkillSyncBackups.isNotEmpty()) {
+            val batchDirectory = SyncBackupLayout.batchDirectory(backupRoot, batchId)
+            userSkillSyncBackups.forEach { backup -> validateSkillRemovalBackupDirectory(batchDirectory, backup) }
+            require(Files.isDirectory(batchDirectory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                "用户级 Skill 同步备份批次目录不存在：$batchDirectory"
+            }
+            return folderOpener.openFolderFor(batchDirectory)
+        }
         val skillRemoval = skillRemovalAuditRepository.findById(batchId)
         if (skillRemoval != null) {
             val batchDirectory = SyncBackupLayout.batchDirectory(backupRoot, batchId)
@@ -463,12 +682,17 @@ class OperationsDashboardService(
                 ),
                 mcpRemovalAuditRepository = SqliteMcpRemovalAuditRepository(database),
                 skillRemovalAuditRepository = SqliteSkillRemovalAuditRepository(database),
+                userSkillSyncAuditRepository = SqliteUserSkillSyncAuditRepository(database),
+                userMcpSyncAuditRepository = SqliteUserMcpSyncAuditRepository(database),
             )
         }
 
         /** 用户级审计只读投影使用的稳定展示身份，不会写入项目表或同步订阅。 */
         private const val USER_ENVIRONMENT_ID = "current-user-environment"
         private const val USER_ENVIRONMENT_NAME = "当前用户环境"
+        private const val USER_SKILL_SYNC_PLAN_ID = "user-skill-sync"
+        private const val USER_MCP_SYNC_PLAN_ID = "user-mcp-sync"
+        private const val USER_MCP_HASH_NOT_PERSISTED = "not-persisted-for-secret-safety"
     }
 }
 

@@ -19,7 +19,7 @@ import kotlin.test.assertTrue
 class SqliteProjectRepositoryTest {
     /**
      * 场景：从空目录初始化数据库，保存项目、标签、制品缓存和扫描问题，再删除项目。
-     * 预期：单份 V1 最终基线初始化成功；标签大小写去重；缓存字段可恢复；删除项目后外键级联清理缓存。
+     * 预期：冻结 V1 与后续连续迁移初始化成功；标签大小写去重；缓存字段可恢复；删除项目后外键级联清理缓存。
      */
     @Test
     fun `migrates empty database and persists project tags and scan cache`() {
@@ -31,8 +31,8 @@ class SqliteProjectRepositoryTest {
 
             val database = SqliteDatabase(temp.resolve("data/sync.db"))
             val repository = SqliteProjectRepository(database)
-            // 1.0.0 只安装最终 V1，并在同一历史行直接保存摘要；正式发布后只能追加新版本。
-            assertEquals(1, database.schemaVersion())
+            // V1 保持冻结；空库通过 B3 直接获得与 V1→V3 增量链等价的结构和连续历史摘要。
+            assertEquals(3, database.schemaVersion())
 
             val registered = repository.upsertProject(
                 WorkspaceProjectCandidate(

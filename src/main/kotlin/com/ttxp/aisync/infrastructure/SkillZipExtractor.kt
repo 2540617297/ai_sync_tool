@@ -132,7 +132,7 @@ class SkillZipExtractor {
  * 一次 ZIP 解包的临时 Skill 根。
  *
  * @property skillRoot 已完成路径安全校验的临时 Skill 根目录。
- * @property skillName 导入中央库时使用的名称；包装目录优先，否则使用 ZIP 文件名。
+ * @property skillName `SKILL.md.name` 缺失时的导入回退名；包装目录优先，否则使用 ZIP 文件名。
  * @property temporaryRoot 仅供 [close] 清理的系统临时根，不能作为中央工作路径持久化。
  */
 class SkillZipExtraction internal constructor(

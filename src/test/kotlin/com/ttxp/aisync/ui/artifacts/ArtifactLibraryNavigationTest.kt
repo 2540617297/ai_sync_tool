@@ -94,6 +94,24 @@ class ArtifactLibraryNavigationTest {
     }
 
     /**
+     * 验证目标：覆盖应用刚打开时中央列表先于用户级 Skill 扫描完成的异步顺序。
+     * 场景：用户立即点击右侧 `flux-git-pr-workflow`，首次匹配时左侧分组为空，随后用户扫描返回同名组。
+     * 输入：同一中央 Skill，以及加载前后的两份左侧分组快照。
+     * 预期：首次允许返回空供界面暂存请求；分组到达后使用同一规范化名称即可恢复精确定位。
+     */
+    @Test
+    fun `recovers central skill link after user groups finish loading`() {
+        val central = centralArtifact("flux-git-pr-workflow")
+
+        assertNull(findSkillGroupForCentralArtifact(emptyList(), central))
+        val loadedGroup = libraryGroup("flux-git-pr-workflow", "flux-git-pr-workflow")
+        assertEquals(
+            loadedGroup,
+            findSkillGroupForCentralArtifact(listOf(loadedGroup), central),
+        )
+    }
+
+    /**
      * 场景：其它协议制品与项目 Skill 使用了相同规范化名称。
      * 预期：三栏联动严格限定 Skill，不能因为重名把 MCP/Rule 点击错误映射为项目 Skill。
      */

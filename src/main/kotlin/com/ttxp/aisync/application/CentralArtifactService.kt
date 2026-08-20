@@ -67,6 +67,7 @@ import com.ttxp.aisync.infrastructure.RuleTargetFormatRenderer
 import com.ttxp.aisync.infrastructure.ScanIgnoreRules
 import com.ttxp.aisync.infrastructure.SkillExternalDependencyCodec
 import com.ttxp.aisync.infrastructure.SkillExternalDependencyPolicy
+import com.ttxp.aisync.infrastructure.SkillNamePolicy
 import com.ttxp.aisync.infrastructure.SkillZipExtractor
 import com.ttxp.aisync.infrastructure.database.CentralArtifactImportCommand
 import com.ttxp.aisync.infrastructure.database.CentralArtifactRepository
@@ -1320,11 +1321,24 @@ class CentralArtifactService(
      */
     private fun refreshManualSkill(workingPath: Path): ManualSkillRefreshOutcome {
         storage.validateSkillWorkingDirectory(workingPath)
-        val name = workingPath.fileName.toString()
+        // 中央人工投放也必须与目录、ZIP、仓库、项目和用户导入使用同一逻辑身份。物理目录只在
+        // frontmatter 未声明 name 时兜底；两者不同时保留人工目录原位，避免刷新用例擅自搬移文件。
+        val name = SkillNamePolicy.resolve(workingPath, workingPath.fileName.toString())
         val normalizedName = normalizeName(name)
-        val existingArtifact = listLocalArtifacts().firstOrNull {
+        val localSkills = listLocalArtifacts().filter { artifact -> artifact.type == ArtifactType.SKILL }
+        val normalizedWorkingPath = workingPath.toAbsolutePath().normalize()
+        val existingByPath = localSkills.firstOrNull { artifact ->
+            artifact.workingPath?.toAbsolutePath()?.normalize() == normalizedWorkingPath
+        }
+        val existingByName = localSkills.firstOrNull {
             it.type == ArtifactType.SKILL && it.normalizedName == normalizedName
         }
+        require(existingByPath == null || existingByName == null || existingByPath.id == existingByName.id) {
+            "SKILL.md name 已被其它中央工作目录使用：$name"
+        }
+        // 编辑中央 SKILL.md 改名时必须按 working_path 识别原制品并原位更新身份，不能创建第二个
+        // Artifact 共同引用同一目录；首次人工投放则仍可按逻辑名称复用已登记身份。
+        val existingArtifact = existingByPath ?: existingByName
         existingArtifact?.let { artifact ->
             val registeredWorkingPath = artifact.workingPath
                 ?: error("中央 Skill 缺少 working_path，请删除无效数据后重新刷新：${artifact.name}")
@@ -1365,6 +1379,7 @@ class CentralArtifactService(
             }
             val result = repository.importAndActivate(
                 CentralArtifactImportCommand(
+                    artifactId = existingArtifact?.id,
                     namespace = ArtifactNamespace.LOCAL,
                     type = ArtifactType.SKILL,
                     name = name,
@@ -1390,8 +1405,9 @@ class CentralArtifactService(
      * 把用户通过系统目录选择器明确选择的普通 Skill 目录直接导入中央制品库并激活。
      *
      * 该入口不依赖项目扫描缓存，也不会把来源伪装成项目或用户级标准配置。来源必须是包含普通
-     * `SKILL.md` 的真实目录，且整棵受管树不能包含符号链接、Junction 或特殊文件。目录名作为
-     * Skill 展示名称；内容复制到中央平铺工作目录，并按完整目录 Hash 创建、复用或重新激活 rN。
+     * `SKILL.md` 的真实目录，且整棵受管树不能包含符号链接、Junction 或特殊文件。合法的
+     * frontmatter `name` 作为 Skill 展示名称，缺失时才回退目录名；内容复制到中央平铺工作目录，
+     * 并按完整目录 Hash 创建、复用或重新激活 rN。
      *
      * @param sourceDirectory 用户明确选择的 Skill 根目录；不可为空，允许位于任意可读位置。
      * @return 本次中央导入结果；相同内容返回 [com.ttxp.aisync.domain.ArtifactImportChange.NO_CHANGE]。
@@ -1413,7 +1429,7 @@ class CentralArtifactService(
 
         val currentHash = fileHasher.hash(sourcePath)
         return importValidatedSkillDirectory(
-            name = sourcePath.fileName?.toString() ?: error("无法读取 Skill 目录名：$sourcePath"),
+            fallbackName = sourcePath.fileName?.toString() ?: error("无法读取 Skill 目录名：$sourcePath"),
             sourcePath = sourcePath,
             currentHash = currentHash,
             sourceProjectId = null,
@@ -1439,7 +1455,7 @@ class CentralArtifactService(
         storage.validateSkillWorkingDirectory(extracted.skillRoot)
         val currentHash = fileHasher.hash(extracted.skillRoot)
         importValidatedSkillDirectory(
-            name = extracted.skillName,
+            fallbackName = extracted.skillName,
             sourcePath = extracted.skillRoot,
             currentHash = currentHash,
             sourceProjectId = null,
@@ -1474,7 +1490,7 @@ class CentralArtifactService(
             "仓库 Skill 内容已变化，请刷新仓库列表后重新下载。"
         }
         return importValidatedSkillDirectory(
-            name = installName,
+            fallbackName = installName,
             sourcePath = sourcePath,
             currentHash = currentHash,
             sourceProjectId = null,
@@ -1530,7 +1546,7 @@ class CentralArtifactService(
             }
             storage.validateSkillWorkingDirectory(importSource)
             return importValidatedSkillDirectory(
-                name = currentOccurrence.name,
+                fallbackName = currentOccurrence.name,
                 sourcePath = importSource,
                 currentHash = currentHash,
                 sourceProjectId = currentOccurrence.projectId,
@@ -1570,7 +1586,7 @@ class CentralArtifactService(
         check(currentHash == expectedHash) { "用户级 Skill 内容已变化，请重新扫描后再导入。" }
 
         return importValidatedSkillDirectory(
-            name = source.name,
+            fallbackName = source.name,
             sourcePath = normalizedSource,
             currentHash = currentHash,
             sourceProjectId = null,
@@ -1828,7 +1844,7 @@ class CentralArtifactService(
      * 项目导入和用户级导入共享中央 Revision、工作目录漂移检查、严格原子替换与数据库失败补偿；
      * 两者的来源授权仍在进入本方法之前分别完成，不能用该私有函数跳过项目缓存或用户目录边界。
      *
-     * @param name Skill 展示名称，也是新中央工作目录的一级目录名。
+     * @param fallbackName `SKILL.md.name` 缺失时使用的来源名称；不会覆盖合法的显式声明。
      * @param sourcePath 已验证且包含普通 `SKILL.md` 的真实目录。
      * @param currentHash 调用方刚计算的完整目录 Hash。
      * @param sourceProjectId 仅项目扫描导入提供；用户级导入固定为 `null`。
@@ -1838,7 +1854,7 @@ class CentralArtifactService(
      * 映射，使用默认空操作。
      */
     private fun importValidatedSkillDirectory(
-        name: String,
+        fallbackName: String,
         sourcePath: Path,
         currentHash: String,
         sourceProjectId: String?,
@@ -1848,8 +1864,12 @@ class CentralArtifactService(
     ): ArtifactImportResult {
         storage.validateSkillWorkingDirectory(sourcePath)
 
+        // 所有导入入口都汇聚到这里重新读取 SKILL.md，不能信任扫描缓存、ZIP 名或仓库 installName
+        // 携带的旧显示值。合法声明名成为中央逻辑身份；缺失时 fallbackName 仅作为物理来源回退名。
+        val resolvedName = SkillNamePolicy.resolve(sourcePath, fallbackName)
+
         // 项目导入、用户级导入和人工刷新始终面对同一个按规范化名称定位的平铺工作目录。
-        val normalizedName = normalizeName(name)
+        val normalizedName = normalizeName(resolvedName)
         val existingArtifact = listLocalArtifacts().firstOrNull {
             it.type == ArtifactType.SKILL && it.normalizedName == normalizedName
         }
@@ -1858,7 +1878,7 @@ class CentralArtifactService(
             requireNotNull(artifact.workingPath) {
                 "中央 Skill 缺少 working_path，请删除无效数据后重新导入：${artifact.name}"
             }
-        } ?: storage.skillWorkingPath(name)
+        } ?: storage.skillWorkingPath(resolvedName)
         if (existingArtifact == null && Files.exists(workingPath)) {
             error("中央目录已存在未登记的同名 Skill，请先执行“刷新中央目录”：$workingPath")
         }
@@ -1923,7 +1943,7 @@ class CentralArtifactService(
                 CentralArtifactImportCommand(
                     namespace = ArtifactNamespace.LOCAL,
                     type = ArtifactType.SKILL,
-                    name = name,
+                    name = resolvedName,
                     normalizedName = normalizedName,
                     storageKey = storageKey,
                     contentHash = currentHash,

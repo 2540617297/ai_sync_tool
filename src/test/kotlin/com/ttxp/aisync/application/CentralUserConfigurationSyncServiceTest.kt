@@ -10,11 +10,16 @@ import com.ttxp.aisync.domain.SyncOperationType
 import com.ttxp.aisync.domain.SyncState
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.domain.UserConfigurationArtifact
+import com.ttxp.aisync.domain.UserMcpSyncAuditStatus
+import com.ttxp.aisync.domain.UserMcpSyncSourceKind
 import com.ttxp.aisync.infrastructure.CentralRegistryStorage
+import com.ttxp.aisync.infrastructure.AtomicPathMover
 import com.ttxp.aisync.infrastructure.FileHasher
 import com.ttxp.aisync.infrastructure.McpSafeConfigurationWriter
 import com.ttxp.aisync.infrastructure.database.SqliteCentralArtifactRepository
 import com.ttxp.aisync.infrastructure.database.SqliteDatabase
+import com.ttxp.aisync.infrastructure.database.SqliteUserSkillSyncAuditRepository
+import com.ttxp.aisync.infrastructure.database.SqliteUserMcpSyncAuditRepository
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -40,8 +45,10 @@ class CentralUserConfigurationSyncServiceTest {
             val source = Files.createDirectories(userHome.resolve("source/review"))
             Files.writeString(source.resolve("SKILL.md"), "---\nname: review\n---\n# central")
             val hasher = FileHasher()
+            val database = SqliteDatabase(temp.resolve("data/sync.db"))
+            val audits = SqliteUserSkillSyncAuditRepository(database)
             val central = CentralArtifactService(
-                repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
+                repository = SqliteCentralArtifactRepository(database),
                 storage = CentralRegistryStorage(temp.resolve("registry")),
             )
             val imported = central.importUserSkill(
@@ -61,6 +68,7 @@ class CentralUserConfigurationSyncServiceTest {
                 codexSkillDirectory = CodexSkillDirectory.DOT_CODEX,
                 cursorSkillDirectory = CursorSkillDirectory.DOT_CURSOR,
                 backupsRoot = temp.resolve("backups"),
+                userSkillSyncAuditRepository = audits,
             )
 
             val createPlan = service.plan(imported.artifact.id, ArtifactType.SKILL, ToolType.CODEX)
@@ -70,7 +78,8 @@ class CentralUserConfigurationSyncServiceTest {
             val preview = service.buildSkillDiffPreview(createPlan)
             assertEquals(listOf(SkillVariantFileChangeType.ONLY_LEFT), preview.map { diff -> diff.changeType })
 
-            val createResult = service.execute(createPlan, allowUnmanagedOverwrite = false)
+            val batchId = "user-skill-batch"
+            val createResult = service.execute(createPlan, allowUnmanagedOverwrite = false, batchId = batchId)
             assertTrue(createResult.changed)
             val targetFile = userHome.resolve(".codex/skills/review/SKILL.md")
             assertTrue(Files.isRegularFile(targetFile))
@@ -79,6 +88,7 @@ class CentralUserConfigurationSyncServiceTest {
             val noChange = service.execute(
                 service.plan(imported.artifact.id, ArtifactType.SKILL, ToolType.CODEX),
                 allowUnmanagedOverwrite = false,
+                batchId = batchId,
             )
             assertFalse(noChange.changed)
 
@@ -93,10 +103,71 @@ class CentralUserConfigurationSyncServiceTest {
                 service.execute(unmanaged, allowUnmanagedOverwrite = false)
             }
 
-            val takeover = service.execute(unmanaged, allowUnmanagedOverwrite = true)
+            val takeover = service.execute(unmanaged, allowUnmanagedOverwrite = true, batchId = batchId)
             assertTrue(takeover.changed)
             assertTrue(takeover.backupPath != null && Files.isDirectory(takeover.backupPath))
             assertTrue(Files.readString(targetFile).contains("# central"))
+            val auditRecords = audits.listByBatchId(batchId)
+            assertEquals(3, auditRecords.size)
+            assertTrue(auditRecords.all { record -> record.status == com.ttxp.aisync.domain.UserSkillSyncAuditStatus.SUCCEEDED })
+            assertEquals(
+                listOf(SyncOperationType.CREATE, SyncOperationType.NO_CHANGE, SyncOperationType.CONFLICT),
+                auditRecords.map { record -> record.operationType },
+            )
+            assertEquals(takeover.backupPath, auditRecords.last().backupPath)
+            assertEquals(createPlan.centralContentHash, auditRecords.last().actualTargetHash)
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：用户级 Skill 已通过重规划和确认，但底层严格原子移动失败。
+     * 预期：目标保持缺失，独立审计进入 FAILED 并保存安全错误摘要，不遗留 STARTED 假象或正文。
+     */
+    @Test
+    fun `records failed user skill synchronization before target mutation`() {
+        val temp = Files.createTempDirectory("ai-sync-central-user-skill-audit-failure")
+        try {
+            val userHome = Files.createDirectories(temp.resolve("user"))
+            val source = Files.createDirectories(userHome.resolve("source/review"))
+            Files.writeString(source.resolve("SKILL.md"), "---\nname: review\n---\n# central")
+            val database = SqliteDatabase(temp.resolve("data/sync.db"))
+            val audits = SqliteUserSkillSyncAuditRepository(database)
+            val hasher = FileHasher()
+            val central = CentralArtifactService(
+                repository = SqliteCentralArtifactRepository(database),
+                storage = CentralRegistryStorage(temp.resolve("registry")),
+            )
+            val imported = central.importUserSkill(
+                source = UserConfigurationArtifact(
+                    name = "review",
+                    type = ArtifactType.SKILL,
+                    tools = setOf(ToolType.CODEX),
+                    path = source,
+                    contentFingerprint = hasher.hash(source),
+                    recognitionReason = "测试审计失败来源",
+                ),
+                userHome = userHome,
+            )
+            val service = CentralUserConfigurationSyncService(
+                centralArtifactService = central,
+                userHome = userHome,
+                backupsRoot = temp.resolve("backups"),
+                atomicMover = AtomicPathMover { _, _ -> error("atomic move unavailable") },
+                userSkillSyncAuditRepository = audits,
+            )
+            val plan = service.plan(imported.artifact.id, ArtifactType.SKILL, ToolType.CODEX)
+
+            assertFailsWith<IllegalStateException> {
+                service.execute(plan, allowUnmanagedOverwrite = false, batchId = "failed-batch")
+            }
+
+            assertFalse(Files.exists(requireNotNull(plan.targetPath)))
+            val audit = audits.listByBatchId("failed-batch").single()
+            assertEquals(com.ttxp.aisync.domain.UserSkillSyncAuditStatus.FAILED, audit.status)
+            assertTrue(audit.errorMessage.orEmpty().contains("atomic move unavailable"))
+            assertEquals(null, audit.backupPath)
         } finally {
             temp.toFile().deleteRecursively()
         }
@@ -116,8 +187,10 @@ class CentralUserConfigurationSyncServiceTest {
             val userHome = Files.createDirectories(temp.resolve("user"))
             val importFile = temp.resolve("central-mcp.json")
             Files.writeString(importFile, """{"mcpServers":{"docs":{"command":"docs-mcp"}}}""")
+            val database = SqliteDatabase(temp.resolve("data/sync.db"))
+            val audits = SqliteUserMcpSyncAuditRepository(database)
             val central = CentralArtifactService(
-                repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
+                repository = SqliteCentralArtifactRepository(database),
                 storage = CentralRegistryStorage(temp.resolve("registry")),
             )
             val candidate = central.prepareMcpFileImport(importFile).single()
@@ -133,11 +206,12 @@ class CentralUserConfigurationSyncServiceTest {
                 userHome = userHome,
                 backupsRoot = temp.resolve("skill-backups"),
                 mcpWriter = McpSafeConfigurationWriter(backupRoot = temp.resolve("mcp-backups")),
+                userMcpSyncAuditRepository = audits,
             )
 
             val createPlan = service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CURSOR)
             assertEquals(SyncState.MISSING, createPlan.state)
-            val created = service.execute(createPlan, allowUnmanagedOverwrite = false)
+            val created = service.execute(createPlan, allowUnmanagedOverwrite = false, batchId = "central-mcp-create")
             assertTrue(created.changed)
             val installed = Files.readString(target)
             assertTrue(installed.contains("\"theme\""))
@@ -155,7 +229,7 @@ class CentralUserConfigurationSyncServiceTest {
             assertFailsWith<IllegalArgumentException> {
                 service.execute(unmanaged, allowUnmanagedOverwrite = false)
             }
-            val takeover = service.execute(unmanaged, allowUnmanagedOverwrite = true)
+            val takeover = service.execute(unmanaged, allowUnmanagedOverwrite = true, batchId = "central-mcp-takeover")
             assertTrue(takeover.changed)
             assertTrue(takeover.backupPath != null && Files.isRegularFile(takeover.backupPath))
             val replaced = Files.readString(target)
@@ -163,6 +237,15 @@ class CentralUserConfigurationSyncServiceTest {
             assertTrue(replaced.contains("\"other\""))
             assertTrue(replaced.contains("docs-mcp"))
             assertFalse(replaced.contains("local-docs"))
+            val createAudit = audits.listByBatchId("central-mcp-create").single()
+            assertEquals(UserMcpSyncSourceKind.CENTRAL, createAudit.sourceKind)
+            assertEquals(UserMcpSyncAuditStatus.SUCCEEDED, createAudit.status)
+            assertEquals(imported.artifact.id, createAudit.artifactId)
+            assertTrue(createAudit.backupPath != null && Files.isRegularFile(createAudit.backupPath))
+            val takeoverAudit = audits.listByBatchId("central-mcp-takeover").single()
+            assertEquals(SyncOperationType.CONFLICT, takeoverAudit.operationType)
+            assertEquals(UserMcpSyncAuditStatus.SUCCEEDED, takeoverAudit.status)
+            assertTrue(takeoverAudit.backupPath != null && Files.isRegularFile(takeoverAudit.backupPath))
         } finally {
             temp.toFile().deleteRecursively()
         }

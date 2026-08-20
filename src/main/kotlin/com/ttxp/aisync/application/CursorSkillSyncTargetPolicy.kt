@@ -3,6 +3,7 @@ package com.ttxp.aisync.application
 import com.ttxp.aisync.domain.CursorSkillDirectory
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.infrastructure.SkillFrontmatterParser
+import com.ttxp.aisync.infrastructure.SkillNamePolicy
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -84,12 +85,12 @@ object CursorSkillSyncTargetPolicy {
                 // 同父 staging/rollback 目录只属于一次执行过程，即使含 SKILL.md 也不能成为长期订阅目标。
                 .filterNot { candidate -> candidate.fileName.toString().startsWith(".") }
                 .mapNotNull { candidate ->
-                    val metadata = runCatching {
-                        SkillFrontmatterParser.parse(candidate.resolve("SKILL.md"))
-                    }.getOrNull() ?: return@mapNotNull null
-                    val logicalName = metadata["name"].orEmpty().ifBlank { candidate.fileName.toString() }
-                        .trim()
-                        .lowercase(Locale.ROOT)
+                    // 候选间没有共同事务或身份关系。单个目录解析失败或声明非法 name 时只忽略该
+                    // 候选，避免一个无关的损坏 Skill 让当前中央制品无法生成 Cursor 同步目标。
+                    val logicalName = runCatching {
+                        val metadata = SkillFrontmatterParser.parse(candidate.resolve("SKILL.md"))
+                        SkillNamePolicy.resolve(metadata, candidate.fileName.toString())
+                    }.getOrNull()?.trim()?.lowercase(Locale.ROOT) ?: return@mapNotNull null
                     candidate.takeIf { logicalName == normalizedArtifactName }
                 }
                 .sortedBy { candidate -> candidate.toString().lowercase(Locale.ROOT) }

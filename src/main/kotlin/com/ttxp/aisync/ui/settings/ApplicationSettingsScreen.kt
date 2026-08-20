@@ -349,15 +349,23 @@ fun ApplicationSettingsScreen(
             statusMessage = null
             runCatching { withContext(Dispatchers.IO) { historyCleanupService.clear(request) } }
                 .onSuccess { result ->
-                    val auditCount = result.mcpRemovalAuditCount + result.skillRemovalAuditCount
+                    val removalAuditCount = result.mcpRemovalAuditCount + result.skillRemovalAuditCount
+                    val userConfigurationSyncAuditCount =
+                        result.userSkillSyncAuditCount + result.userMcpSyncAuditCount
                     statusMessage = buildString {
                         if (result.request.mode == ApplicationHistoryCleanupMode.ALL_BACKUPS) {
                             append("已清空 ${result.backupBatchCount} 个可安全删除的备份批次；")
-                            append("保留 ${result.syncJobCount} 个同步作业和 $auditCount 条移除审计，")
+                            append(
+                                "保留 ${result.syncJobCount} 个项目同步作业、$userConfigurationSyncAuditCount 条用户级 Skill/MCP 同步审计" +
+                                    "和 $removalAuditCount 条移除审计，",
+                            )
                             append("并撤销其备份文件夹及历史回滚资格；")
                         } else {
                             append("已清空 ${result.syncJobCount} 个同步作业、${result.syncExecutionCount} 条逐项操作日志、")
-                            append("$auditCount 条移除审计和 ${result.backupBatchCount} 个备份批次；")
+                            append(
+                                "$userConfigurationSyncAuditCount 条用户级 Skill/MCP 同步审计、$removalAuditCount 条移除审计" +
+                                    "和 ${result.backupBatchCount} 个备份批次；",
+                            )
                         }
                         append("实际释放 ${formatStorageSize(result.backupBytesReclaimed + result.databaseBytesReclaimed)}。")
                         if (result.protectedRecordCount > 0) {
@@ -966,6 +974,8 @@ fun ApplicationSettingsScreen(
 
     historyCleanupPreview?.let { preview ->
         val removalAuditCount = preview.mcpRemovalAuditCount + preview.skillRemovalAuditCount
+        val userConfigurationSyncAuditCount =
+            preview.userSkillSyncAuditCount + preview.userMcpSyncAuditCount
         val cleanupScopeLabel = when (preview.request.mode) {
             ApplicationHistoryCleanupMode.BEFORE_DAYS -> "${preview.request.retentionDays} 天前"
             ApplicationHistoryCleanupMode.ALL_HISTORY -> "全部已完成历史"
@@ -995,11 +1005,13 @@ fun ApplicationSettingsScreen(
                         lines = if (preview.request.mode == ApplicationHistoryCleanupMode.ALL_BACKUPS) {
                             listOf(
                                 "${preview.backupBatchCount} 个备份批次",
-                                "${preview.syncJobCount} 个同步作业、$removalAuditCount 条移除审计的恢复入口",
+                                "${preview.syncJobCount} 个项目同步作业、$userConfigurationSyncAuditCount 条用户级 Skill/MCP 同步审计、" +
+                                    "$removalAuditCount 条移除审计的恢复入口",
                             )
                         } else {
                             listOf(
                                 "${preview.syncJobCount} 个同步作业 · ${preview.syncExecutionCount} 条逐项日志",
+                                "$userConfigurationSyncAuditCount 条用户级 Skill/MCP 同步审计",
                                 "$removalAuditCount 条 Skill/MCP 移除审计",
                                 "${preview.backupBatchCount} 个独占备份批次",
                             )

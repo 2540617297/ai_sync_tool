@@ -577,6 +577,9 @@ fun ArtifactLibraryScreen(
     var selectedGroupName by remember { mutableStateOf<String?>(null) }
     // 右侧“中央制品库”面板当前选中的制品 ID；为 null 表示制品库为空或未选中。
     var selectedArtifactId by remember { mutableStateOf<String?>(null) }
+    // 右侧中央 Skill 可能先于异步用户级扫描到达。点击发生在左侧分组尚未构建时，暂存其规范化
+    // 名称，并在分组快照更新后重试联动；否则相同操作会因点击时机不同而偶发定位失败。
+    var pendingCentralSkillGroupName by remember { mutableStateOf<String?>(null) }
     // 显式联动请求序号用于处理“再次点击已经选中的条目”：即使名称/ID 没变，另一侧也必须重新
     // 清除遮挡目标的搜索或筛选并滚动定位。序号只属于当前 Composition，不持久化、不参与业务数据。
     var skillGroupRevealRequest by remember { mutableStateOf(0L) }
@@ -1509,6 +1512,28 @@ fun ArtifactLibraryScreen(
         }
     }
 
+    /*
+     * 补偿“中央列表已加载、用户级 Skill 仍在扫描”的异步窗口。这里只在待重试名称仍对应当前
+     * 右侧选中制品时恢复左侧选择，防止较早点击留下的请求覆盖用户随后选择的另一个中央 Skill。
+     * 找不到分组时继续保留请求，以便用户刷新项目或用户环境后再次自动关联；本逻辑只改内存选择，
+     * 不触发扫描、数据库写入或文件操作。
+     */
+    LaunchedEffect(pendingCentralSkillGroupName, selectedArtifactId, skillLibraryGroups, visibleSkillArtifacts) {
+        val pendingName = pendingCentralSkillGroupName ?: return@LaunchedEffect
+        val currentArtifact = visibleSkillArtifacts.firstOrNull { artifact -> artifact.id == selectedArtifactId }
+        if (currentArtifact?.normalizedName != pendingName) {
+            pendingCentralSkillGroupName = null
+            return@LaunchedEffect
+        }
+        val recoveredGroup = findSkillGroupForCentralArtifact(skillLibraryGroups, currentArtifact)
+            ?: return@LaunchedEffect
+        selectedGroupName = recoveredGroup.normalizedName
+        selectedOccurrenceKeys = emptyList()
+        pendingVariantComparison = null
+        pendingCentralSkillGroupName = null
+        skillGroupRevealRequest += 1
+    }
+
     /**
      * 切换右侧中央 Skill，并异步刷新该条目的 Revision 历史。
      *
@@ -1538,6 +1563,7 @@ fun ArtifactLibraryScreen(
      * @param group 新选中的归集；为空时三栏选择全部清空。
      */
     fun selectSkillGroupWithCentral(group: SkillLibrarySourceGroup?) {
+        pendingCentralSkillGroupName = null
         selectedGroupName = group?.normalizedName
         selectedOccurrenceKeys = emptyList()
         pendingVariantComparison = null
@@ -1553,10 +1579,14 @@ fun ArtifactLibraryScreen(
      * @param artifact 用户单击或右击选中的中央 Skill。
      */
     fun selectCentralSkillWithGroup(artifact: CentralArtifact) {
-        selectedGroupName = findSkillGroupForCentralArtifact(
+        val matchingGroup = findSkillGroupForCentralArtifact(
             groups = skillLibraryGroups,
             artifact = artifact,
-        )?.normalizedName
+        )
+        selectedGroupName = matchingGroup?.normalizedName
+        // 分组为空不等于永久不存在：首次打开页面时用户级扫描可能仍在后台执行。保存稳定逻辑名，
+        // 上面的 LaunchedEffect 会在新分组快照到达后复核当前 artifact ID 再恢复选择。
+        pendingCentralSkillGroupName = if (matchingGroup == null) artifact.normalizedName else null
         selectedOccurrenceKeys = emptyList()
         pendingVariantComparison = null
         selectCentralSkillArtifact(artifact)

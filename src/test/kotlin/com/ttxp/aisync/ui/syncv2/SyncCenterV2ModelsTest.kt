@@ -580,6 +580,40 @@ class SyncCenterV2ModelsTest {
         assertEquals(listOf(UserDragAssignment(artifact, ToolType.CODEX)), draft.userAssignments)
     }
 
+    /**
+     * 场景：中央 Skill 已经同步到 Codex/Cursor 用户级目录，且项目中没有副本或长期订阅。
+     * 预期：从制品库点击“同步”后仍自动选中“当前用户”，并精确恢复两个已存在工具；不能因为
+     * Skill 没有项目卡片而退化为要求用户重新手动选择同步目标。
+     */
+    @Test
+    fun restoresExistingSkillUserTargetsForArtifactNavigation() {
+        val artifact = SyncCenterArtifactItem("skill-user", "code-review", ArtifactType.SKILL, 3)
+        val snapshot = SyncCenterV2Snapshot(
+            projects = emptyList(),
+            artifacts = listOf(artifact),
+            subscriptionsByType = emptyMap(),
+            statesBySubscriptionId = emptyMap(),
+            mcpSummariesByArtifactId = emptyMap(),
+        )
+
+        val draft = freshArtifactNavigationDraft(
+            snapshot = snapshot,
+            artifact = artifact,
+            existingUserTools = setOf(ToolType.CODEX, ToolType.CURSOR),
+        )
+
+        assertTrue(draft.selectedProjectIds.isEmpty())
+        assertTrue(draft.assignments.isEmpty())
+        assertTrue(draft.userTargetSelected)
+        assertEquals(
+            listOf(
+                UserDragAssignment(artifact, ToolType.CODEX),
+                UserDragAssignment(artifact, ToolType.CURSOR),
+            ),
+            draft.userAssignments,
+        )
+    }
+
     /** 用户级 MCP 不存在时，未订阅的项目扫描副本不得被快捷同步静默加入编排。 */
     @Test
     fun ignoresUnsubscribedMcpProjectCopiesWithoutExistingUserTarget() {

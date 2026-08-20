@@ -35,8 +35,8 @@ class SkillRepositoryServiceTest {
             writeRepositoryZip(
                 firstArchive,
                 mapOf(
-                    "demo-main/skills/review/SKILL.md" to skill("review", "first version"),
-                    "demo-main/skills/review/scripts/check.txt" to "v1",
+                    "demo-main/skills/review-bundle/SKILL.md" to skill("review", "first version"),
+                    "demo-main/skills/review-bundle/scripts/check.txt" to "v1",
                     "demo-main/skills/docs/SKILL.md" to skill("docs", "documentation helper"),
                 ),
             )
@@ -44,8 +44,8 @@ class SkillRepositoryServiceTest {
             writeRepositoryZip(
                 secondArchive,
                 mapOf(
-                    "demo-main/skills/review/SKILL.md" to skill("review", "second version"),
-                    "demo-main/skills/review/scripts/check.txt" to "v2",
+                    "demo-main/skills/review-bundle/SKILL.md" to skill("review", "second version"),
+                    "demo-main/skills/review-bundle/scripts/check.txt" to "v2",
                     "demo-main/skills/docs/SKILL.md" to skill("docs", "documentation helper"),
                 ),
             )
@@ -72,8 +72,9 @@ class SkillRepositoryServiceTest {
             assertEquals(repository.id, service.listRepositories().single().id)
 
             val firstSnapshot = service.refreshRepository(repository.id)
-            assertEquals(listOf("skills/docs", "skills/review"), firstSnapshot.skills.map { it.directory })
-            val reviewV1 = firstSnapshot.skills.single { it.installName == "review" }
+            assertEquals(listOf("skills/docs", "skills/review-bundle"), firstSnapshot.skills.map { it.directory })
+            val reviewV1 = firstSnapshot.skills.single { it.installName == "review-bundle" }
+            assertEquals("review", reviewV1.displayName)
             assertEquals(RepositorySkillCentralState.NOT_DOWNLOADED, service.centralState(reviewV1))
             assertEquals(firstSnapshot, service.cachedRepositoryView(repository.id)?.snapshot)
             assertEquals(
@@ -88,16 +89,19 @@ class SkillRepositoryServiceTest {
 
             val firstInstall = service.downloadToCentralLibrary(repository.id, reviewV1)
             assertEquals(ArtifactImportChange.CREATED_REVISION, firstInstall.change)
+            assertEquals("review", firstInstall.artifact.name)
+            val firstWorkingPath = requireNotNull(firstInstall.artifact.workingPath)
+            assertEquals("review", firstWorkingPath.fileName.toString())
             assertEquals(RepositorySkillCentralState.CURRENT, service.centralState(reviewV1))
             assertEquals(
                 RepositorySkillCentralState.CURRENT,
                 service.cachedRepositoryView(repository.id)?.centralStates?.get(reviewV1.directory),
             )
-            assertEquals("v1", Files.readString(firstInstall.artifact.workingPath!!.resolve("scripts/check.txt")))
+            assertEquals("v1", Files.readString(firstWorkingPath.resolve("scripts/check.txt")))
 
             currentArchive = secondArchive
             val secondSnapshot = service.refreshRepository(repository.id)
-            val reviewV2 = secondSnapshot.skills.single { it.installName == "review" }
+            val reviewV2 = secondSnapshot.skills.single { it.installName == "review-bundle" }
             assertEquals(RepositorySkillCentralState.UPDATE_AVAILABLE, service.centralState(reviewV2))
 
             val secondInstall = service.downloadToCentralLibrary(repository.id, reviewV2)

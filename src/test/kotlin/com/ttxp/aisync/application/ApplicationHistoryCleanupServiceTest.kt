@@ -48,6 +48,10 @@ class ApplicationHistoryCleanupServiceTest {
             val mcpBackup = createBackup(backupRoot, "mcp-finished", "mcp-data")
             val skillBackup = createBackup(backupRoot, "skill-failed", "skill-data")
             val startedBackup = createBackup(backupRoot, "mcp-started", "started-data")
+            val userSkillBackup = createBackup(backupRoot, "user-skill-finished-batch", "user-skill-data")
+            val userSkillStartedBackup = createBackup(backupRoot, "user-skill-started-batch", "user-skill-started-data")
+            val userMcpBackup = createBackup(backupRoot, "user-mcp-finished-batch", "user-mcp-data")
+            val userMcpStartedBackup = createBackup(backupRoot, "user-mcp-started-batch", "user-mcp-started-data")
 
             val service = ApplicationHistoryCleanupService(database = database, backupRoot = backupRoot)
             val preview = service.preview()
@@ -56,8 +60,10 @@ class ApplicationHistoryCleanupServiceTest {
             assertEquals(1, preview.syncExecutionCount)
             assertEquals(1, preview.mcpRemovalAuditCount)
             assertEquals(1, preview.skillRemovalAuditCount)
-            assertEquals(3, preview.backupBatchCount)
-            assertEquals(2, preview.protectedRecordCount)
+            assertEquals(1, preview.userSkillSyncAuditCount)
+            assertEquals(1, preview.userMcpSyncAuditCount)
+            assertEquals(5, preview.backupBatchCount)
+            assertEquals(4, preview.protectedRecordCount)
             assertTrue(preview.reclaimableBytes > 0L)
 
             val result = service.clear()
@@ -66,13 +72,19 @@ class ApplicationHistoryCleanupServiceTest {
             assertEquals(1, result.syncExecutionCount)
             assertEquals(1, result.mcpRemovalAuditCount)
             assertEquals(1, result.skillRemovalAuditCount)
-            assertEquals(3, result.backupBatchCount)
+            assertEquals(1, result.userSkillSyncAuditCount)
+            assertEquals(1, result.userMcpSyncAuditCount)
+            assertEquals(5, result.backupBatchCount)
             assertTrue(result.warnings.isEmpty())
             assertFalse(Files.exists(completedBackup))
             assertFalse(Files.exists(mcpBackup))
             assertFalse(Files.exists(skillBackup))
+            assertFalse(Files.exists(userSkillBackup))
+            assertFalse(Files.exists(userMcpBackup))
             assertTrue(Files.exists(protectedBackup))
             assertTrue(Files.exists(startedBackup))
+            assertTrue(Files.exists(userSkillStartedBackup))
+            assertTrue(Files.exists(userMcpStartedBackup))
             assertEquals(protected.id, repository.listRecentJobs().single().id)
             assertDatabaseCounts(database, expectedMcpAudits = 1, expectedSkillAudits = 0)
         } finally {
@@ -164,8 +176,9 @@ class ApplicationHistoryCleanupServiceTest {
     }
 
     /**
-     * 场景：成功作业拥有可回滚备份，另有一个数据库未引用的遗留批次，用户选择“仅清空全部备份”。
-     * 预期：两个目录都删除，作业与逐项日志保留，但恢复路径和 rollbackMetadataCaptured 被清空。
+     * 场景：成功项目作业和用户级 Skill 审计各有 before 备份，另有一个未引用遗留批次，用户选择
+     * “仅清空全部备份”。预期：三个目录都删除，两类日志正文保留，但所有备份引用和项目历史回滚
+     * 资格被清空。
      */
     @Test
     fun `clears all removable backups while retaining operation audit rows`() {
@@ -178,6 +191,8 @@ class ApplicationHistoryCleanupServiceTest {
             repository.updateJob(job.id, SyncJobStatus.SUCCEEDED, completed = true)
             val operationBackup = createBackup(backupRoot, "backup-only-batch", "operation")
             val orphanBackup = createBackup(backupRoot, "orphan-batch", "orphan")
+            val userSkillBackup = createBackup(backupRoot, "user-skill-backup-batch", "user-skill-operation")
+            val userMcpBackup = createBackup(backupRoot, "user-mcp-backup-batch", "user-mcp-operation")
             database.connect().use { connection ->
                 connection.prepareStatement(
                     "UPDATE sync_execution SET backup_path = ?, rollback_metadata_captured = 1 WHERE job_id = ?",
@@ -186,25 +201,80 @@ class ApplicationHistoryCleanupServiceTest {
                     statement.setString(2, job.id)
                     statement.executeUpdate()
                 }
+                connection.prepareStatement(
+                    """
+                    INSERT INTO user_mcp_sync_audit(
+                        id, batch_id, source_kind, artifact_id, active_version_id, server_name,
+                        target_tool, target_path, operation_type, status, created_at, completed_at, backup_path
+                    ) VALUES (
+                        'user-mcp-backup', 'user-mcp-backup-batch', 'CENTRAL', 'artifact', 'version', 'server',
+                        'CURSOR', 'target', 'UPDATE', 'SUCCEEDED', ?, ?, ?
+                    )
+                    """.trimIndent(),
+                ).use { statement ->
+                    statement.setString(1, Instant.EPOCH.toString())
+                    statement.setString(2, Instant.EPOCH.toString())
+                    statement.setString(3, userMcpBackup.resolve("before.txt").toString())
+                    statement.executeUpdate()
+                }
+                connection.prepareStatement(
+                    """
+                    INSERT INTO user_skill_sync_audit(
+                        id, batch_id, artifact_id, active_version_id, skill_name, target_tool, target_path,
+                        operation_type, expected_central_hash, status, created_at, completed_at,
+                        actual_target_hash, backup_path
+                    ) VALUES (
+                        'user-skill-backup', 'user-skill-backup-batch', 'artifact', 'version', 'skill',
+                        'CODEX', 'target', 'UPDATE', 'central-hash', 'SUCCEEDED', ?, ?, 'central-hash', ?
+                    )
+                    """.trimIndent(),
+                ).use { statement ->
+                    statement.setString(1, Instant.EPOCH.toString())
+                    statement.setString(2, Instant.EPOCH.toString())
+                    statement.setString(3, userSkillBackup.resolve("before.txt").toString())
+                    statement.executeUpdate()
+                }
             }
             val request = ApplicationHistoryCleanupRequest(mode = ApplicationHistoryCleanupMode.ALL_BACKUPS)
             val service = ApplicationHistoryCleanupService(database = database, backupRoot = backupRoot)
 
             val preview = service.preview(request)
             assertEquals(1, preview.syncJobCount)
-            assertEquals(2, preview.backupBatchCount)
+            assertEquals(1, preview.userSkillSyncAuditCount)
+            assertEquals(1, preview.userMcpSyncAuditCount)
+            assertEquals(4, preview.backupBatchCount)
 
             val result = service.clear(request)
 
             assertEquals(1, result.syncJobCount)
-            assertEquals(2, result.backupBatchCount)
+            assertEquals(1, result.userSkillSyncAuditCount)
+            assertEquals(1, result.userMcpSyncAuditCount)
+            assertEquals(4, result.backupBatchCount)
             assertFalse(Files.exists(operationBackup))
             assertFalse(Files.exists(orphanBackup))
+            assertFalse(Files.exists(userSkillBackup))
+            assertFalse(Files.exists(userMcpBackup))
             val (retainedJob, retainedExecutions) = repository.loadJob(job.id)
             assertEquals(SyncJobStatus.SUCCEEDED, retainedJob.status)
             assertEquals(1, retainedExecutions.size)
             assertEquals(null, retainedExecutions.single().backupPath)
             assertFalse(retainedExecutions.single().rollbackMetadataCaptured)
+            database.connect().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.executeQuery(
+                        "SELECT backup_path FROM user_skill_sync_audit WHERE id = 'user-skill-backup'",
+                    ).use { resultSet ->
+                        assertTrue(resultSet.next())
+                        assertEquals(null, resultSet.getString("backup_path"))
+                    }
+                    statement.executeQuery(
+                        "SELECT backup_path FROM user_mcp_sync_audit WHERE id = 'user-mcp-backup'",
+                    ).use { resultSet ->
+                        assertTrue(resultSet.next())
+                        assertEquals(null, resultSet.getString("backup_path"))
+                    }
+                }
+            }
         } finally {
             temp.toFile().deleteRecursively()
         }
@@ -232,6 +302,28 @@ class ApplicationHistoryCleanupServiceTest {
             }
             connection.prepareStatement(
                 """
+                INSERT INTO user_mcp_sync_audit(
+                    id, batch_id, source_kind, artifact_id, active_version_id, server_name,
+                    target_tool, target_path, operation_type, status, created_at, backup_path
+                ) VALUES (?, ?, 'CENTRAL', 'artifact', 'version', 'server', 'CURSOR', 'target-user-mcp',
+                    'UPDATE', ?, ?, ?)
+                """.trimIndent(),
+            ).use { statement ->
+                listOf(
+                    Triple("user-mcp-finished", "user-mcp-finished-batch", "SUCCEEDED"),
+                    Triple("user-mcp-started", "user-mcp-started-batch", "STARTED"),
+                ).forEach { (id, batchId, status) ->
+                    statement.setString(1, id)
+                    statement.setString(2, batchId)
+                    statement.setString(3, status)
+                    statement.setString(4, Instant.EPOCH.toString())
+                    statement.setString(5, "placeholder")
+                    statement.addBatch()
+                }
+                statement.executeBatch()
+            }
+            connection.prepareStatement(
+                """
                 INSERT INTO skill_removal_audit(
                     id, scope, skill_name, target_path, expected_directory_hash, status, created_at
                 ) VALUES ('skill-failed', 'USER', 'skill', 'target-skill', 'directory-hash', 'FAILED', ?)
@@ -239,6 +331,28 @@ class ApplicationHistoryCleanupServiceTest {
             ).use { statement ->
                 statement.setString(1, Instant.EPOCH.toString())
                 statement.executeUpdate()
+            }
+            connection.prepareStatement(
+                """
+                INSERT INTO user_skill_sync_audit(
+                    id, batch_id, artifact_id, active_version_id, skill_name, target_tool, target_path,
+                    operation_type, expected_central_hash, status, created_at, backup_path
+                ) VALUES (?, ?, 'artifact', 'version', 'skill', 'CODEX', 'target-user-skill',
+                    'UPDATE', 'central-hash', ?, ?, ?)
+                """.trimIndent(),
+            ).use { statement ->
+                listOf(
+                    Triple("user-skill-finished", "user-skill-finished-batch", "SUCCEEDED"),
+                    Triple("user-skill-started", "user-skill-started-batch", "STARTED"),
+                ).forEach { (id, batchId, status) ->
+                    statement.setString(1, id)
+                    statement.setString(2, batchId)
+                    statement.setString(3, status)
+                    statement.setString(4, Instant.EPOCH.toString())
+                    statement.setString(5, "placeholder")
+                    statement.addBatch()
+                }
+                statement.executeBatch()
             }
         }
     }
@@ -277,6 +391,14 @@ class ApplicationHistoryCleanupServiceTest {
                 statement.executeQuery("SELECT COUNT(*) FROM skill_removal_audit").use { result ->
                     result.next()
                     assertEquals(expectedSkillAudits, result.getInt(1))
+                }
+                statement.executeQuery("SELECT COUNT(*) FROM user_skill_sync_audit").use { result ->
+                    result.next()
+                    assertEquals(1, result.getInt(1))
+                }
+                statement.executeQuery("SELECT COUNT(*) FROM user_mcp_sync_audit").use { result ->
+                    result.next()
+                    assertEquals(1, result.getInt(1))
                 }
             }
         }

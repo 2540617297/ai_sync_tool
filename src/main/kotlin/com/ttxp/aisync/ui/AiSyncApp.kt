@@ -210,7 +210,7 @@ fun AiSyncApp(
     // 伪装成项目登记。项目页在展示时才把这份内存快照与当前项目缓存组合为生效关系。
     val userEnvironmentDiscoveryService = remember { UserEnvironmentDiscoveryService() }
     // 用户级补齐拥有独立执行边界，不把用户主目录注册为项目，也不绕过 Skill/MCP 的安全写入协议。
-    val userConfigurationSyncService = remember { UserConfigurationSyncService() }
+    val userConfigurationSyncService = remember { UserConfigurationSyncService.createDefault() }
     // AI 识别会话管理器必须是应用级单例，才能保证跨项目始终最多运行一个 CLI 并正确维护等待队列。
     val aiRecognitionSessionManager = remember { AiRecognitionSessionManager.createDefault() }
     val centralArtifactService = remember { CentralArtifactService.createDefault() }
@@ -226,7 +226,7 @@ fun AiSyncApp(
     // 中央到用户级同步复用同一中央服务读取 ACTIVE 快照，但保持独立的一次性规划/执行模型，
     // 不把用户主目录注册成项目或写入项目订阅表。
     val centralUserConfigurationSyncService = remember(centralArtifactService) {
-        CentralUserConfigurationSyncService(centralArtifactService)
+        CentralUserConfigurationSyncService.createDefault(centralArtifactService)
     }
     // 规划服务保持只读；执行服务单独封装备份、原子替换和失败回滚，UI 不能绕过其安全检查。
     val syncPlanningService = remember { SyncPlanningService.createDefault() }

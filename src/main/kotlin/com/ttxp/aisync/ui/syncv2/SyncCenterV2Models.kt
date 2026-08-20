@@ -222,17 +222,17 @@ internal fun suggestedDragAssignmentsForArtifactNavigation(
 internal data class ArtifactNavigationDraft(
     val selectedProjectIds: Set<String>,
     val assignments: List<DragAssignment>,
-    /** 是否展示唯一的“当前用户”目标；非 MCP 快捷同步固定为 `false`。 */
+    /** 是否展示唯一的“当前用户”目标；仅 Skill/MCP 快捷同步可根据已存在目标自动选中。 */
     val userTargetSelected: Boolean = false,
-    /** 把当前 MCP 同时放入已存在的用户级目标，便于编排区完整呈现实际作用域。 */
+    /** 把当前 Skill/MCP 同时放入已存在的用户级目标，便于编排区完整呈现实际作用域。 */
     val userAssignments: List<UserDragAssignment> = emptyList(),
 )
 
 /**
  * 根据最新快照生成一次全新的制品库跳转编排，不读取或合并任何旧页面状态。
  *
- * @param existingUserTools 只允许传入已确认存在精确同名 MCP Server 的工具（内容相同或不同均可）；
- * 缺失、无法判断和停用状态不得进入自动范围。
+ * @param existingUserTools 只允许传入已确认存在目标的用户级工具。Skill 由目标目录实时计划证明，
+ * MCP 由精确同名 Server 检查证明；内容相同或不同均可，缺失、无法判断和停用状态不得自动带入。
  * @param requestedProjectId 右键具体项目副本发起时的精确项目 ID；非空时只保留该项目的
  * 编排卡，不把同名 Skill 的其它项目扩大进本次范围。项目不存在或与制品无可证明
  * 关系时返回空项目草稿，由上层显示过期提示。
@@ -243,8 +243,10 @@ internal fun freshArtifactNavigationDraft(
     existingUserTools: Set<ToolType> = emptySet(),
     requestedProjectId: String? = null,
 ): ArtifactNavigationDraft {
-    val mcpUserTools = existingUserTools.takeIf { artifact.type == ArtifactType.MCP }.orEmpty()
-    val assignments = suggestedDragAssignmentsForArtifactNavigation(snapshot, artifact, mcpUserTools)
+    val supportedUserTools = existingUserTools
+        .takeIf { artifact.type == ArtifactType.SKILL || artifact.type == ArtifactType.MCP }
+        .orEmpty()
+    val assignments = suggestedDragAssignmentsForArtifactNavigation(snapshot, artifact, supportedUserTools)
         .let { suggested ->
             // 具体项目副本的右键快捷入口只授权该项目；null 保留原有“中央制品快捷同步”语义。
             requestedProjectId?.let { projectId ->
@@ -254,10 +256,10 @@ internal fun freshArtifactNavigationDraft(
     return ArtifactNavigationDraft(
         selectedProjectIds = assignments.mapTo(linkedSetOf(), DragAssignment::projectId),
         assignments = assignments,
-        // 项目副本快捷入口明确只指向项目，不应附带用户级 MCP 目标。
+        // 项目副本快捷入口明确只指向项目，不应附带用户级 Skill/MCP 目标。
         // 当前用户只是一个展示落点；真实深链同步工具范围由下面的 userAssignments 精确保存。
-        userTargetSelected = requestedProjectId == null && mcpUserTools.isNotEmpty(),
-        userAssignments = mcpUserTools.takeIf { requestedProjectId == null }.orEmpty()
+        userTargetSelected = requestedProjectId == null && supportedUserTools.isNotEmpty(),
+        userAssignments = supportedUserTools.takeIf { requestedProjectId == null }.orEmpty()
             .sortedBy(ToolType::ordinal)
             .map { tool -> UserDragAssignment(artifact = artifact, targetTool = tool) },
     )

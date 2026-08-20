@@ -3,8 +3,12 @@ package com.ttxp.aisync.application
 import com.ttxp.aisync.domain.ArtifactType
 import com.ttxp.aisync.domain.CodexSkillDirectory
 import com.ttxp.aisync.domain.CursorSkillDirectory
+import com.ttxp.aisync.domain.SyncOperationType
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.domain.UserConfigurationArtifact
+import com.ttxp.aisync.domain.UserMcpSyncAuditRecord
+import com.ttxp.aisync.domain.UserMcpSyncAuditStatus
+import com.ttxp.aisync.domain.UserMcpSyncSourceKind
 import com.ttxp.aisync.infrastructure.AppPaths
 import com.ttxp.aisync.infrastructure.AtomicPathMover
 import com.ttxp.aisync.infrastructure.FileHasher
@@ -16,9 +20,13 @@ import com.ttxp.aisync.infrastructure.McpSemanticFingerprint
 import com.ttxp.aisync.infrastructure.McpTargetCompatibilityPolicy
 import com.ttxp.aisync.infrastructure.NioAtomicPathMover
 import com.ttxp.aisync.infrastructure.SafeDirectoryOperations
+import com.ttxp.aisync.infrastructure.database.SqliteDatabase
+import com.ttxp.aisync.infrastructure.database.SqliteUserMcpSyncAuditRepository
+import com.ttxp.aisync.infrastructure.database.UserMcpSyncAuditRepository
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.time.Instant
 import java.util.Locale
 import java.util.UUID
 import kotlin.io.path.absolute
@@ -60,6 +68,8 @@ class UserConfigurationSyncService(
     private val mcpCodec: McpCanonicalCodec = McpCanonicalCodec(),
     private val mcpSemanticFingerprint: McpSemanticFingerprint = McpSemanticFingerprint(mcpCodec),
     private val mcpWriter: McpSafeConfigurationWriter = McpSafeConfigurationWriter(),
+    private val userMcpSyncAuditRepository: UserMcpSyncAuditRepository = UserMcpSyncAuditRepository.NONE,
+    private val now: () -> Instant = Instant::now,
 ) {
     /** 构造时固定规范化用户根，避免执行期间系统属性变化导致路径边界漂移。 */
     private val normalizedUserHome = userHome.absolute().normalize()
@@ -102,6 +112,7 @@ class UserConfigurationSyncService(
      *
      * @param source 用户在详情中明确选择的物理来源；执行时会重新读取并校验。
      * @param targetTool 用户明确选择的一个缺失工具。
+     * @param batchId 操作日志展示批次；调用方未参与混合编排时由服务生成。
      * @return 安装路径、动作和不会包含密钥值的提示。
      * @throws IllegalArgumentException 来源越界、协议不支持、目标工具已由来源消费或结构不合法时抛出。
      * @throws IllegalStateException 来源已变化、目标存在冲突、原子安装或 MCP 安全写入失败时抛出。
@@ -110,11 +121,12 @@ class UserConfigurationSyncService(
     fun synchronize(
         source: UserConfigurationArtifact,
         targetTool: ToolType,
+        batchId: String = UUID.randomUUID().toString(),
     ): UserConfigurationSyncResult {
         validateSourceAndTarget(source, targetTool, requireSourceOnDisk = true)
         return when (source.type) {
             ArtifactType.SKILL -> synchronizeSkill(source, targetTool)
-            ArtifactType.MCP -> synchronizeMcp(source, targetTool)
+            ArtifactType.MCP -> synchronizeMcp(source, targetTool, batchId)
             ArtifactType.RULE -> error("Rule 不支持用户级跨工具补齐。")
         }
     }
@@ -182,7 +194,9 @@ class UserConfigurationSyncService(
     private fun synchronizeMcp(
         source: UserConfigurationArtifact,
         targetTool: ToolType,
+        batchId: String,
     ): UserConfigurationSyncResult {
+        require(batchId.isNotBlank()) { "用户级 MCP 补齐批次 ID 不能为空。" }
         val sourceTool = source.tools.singleOrNull()
             ?: throw IllegalArgumentException("MCP 物理来源必须唯一归属一个工具。")
         val sourceParse = mcpParser.parse(sourceTool, source.path)
@@ -210,9 +224,21 @@ class UserConfigurationSyncService(
             // Codex 会把“默认启用”和 SecretRef 投影到自己的官方字段，完整 canonical Hash 因而可能
             // 与 Cursor/Claude 不同。这里只判断是否需要补齐，必须按跨工具语义比较；writer 的精确
             // expectedServerHash 仍用于真正写入时的并发保护，不能替换成语义指纹。
-            check(mcpSemanticFingerprint.equivalent(server, requireNotNull(currentServer))) {
-                "目标工具已经存在内容不同的同名 MCP Server，拒绝自动覆盖：${server.name}"
+            val equivalent = mcpSemanticFingerprint.equivalent(server, requireNotNull(currentServer))
+            val auditId = createMcpAudit(
+                source = source,
+                sourceTool = sourceTool,
+                targetTool = targetTool,
+                target = target,
+                operationType = if (equivalent) SyncOperationType.NO_CHANGE else SyncOperationType.CONFLICT,
+                batchId = batchId,
+            )
+            if (!equivalent) {
+                val error = "目标工具已经存在内容不同的同名 MCP Server，拒绝自动覆盖：${server.name}"
+                runCatching { userMcpSyncAuditRepository.markFailed(auditId, error, null, now()) }
+                error(error)
             }
+            userMcpSyncAuditRepository.markSucceeded(auditId, null, now())
             return UserConfigurationSyncResult(
                 targetTool = targetTool,
                 targetPath = target,
@@ -221,18 +247,42 @@ class UserConfigurationSyncService(
             )
         }
 
-        mcpWriter.update(
-            McpConfigurationWriteRequest(
-                // 底层写入器按受控根做路径校验；用户级流程明确使用用户根而不是虚拟项目。
-                projectRoot = normalizedUserHome,
-                tool = targetTool,
-                targetPath = target,
-                server = server,
-                expectedFileHash = expectedFileHash,
-                expectedServerHash = null,
-                backupProjectName = "当前用户环境",
-            ),
+        val auditId = createMcpAudit(
+            source = source,
+            sourceTool = sourceTool,
+            targetTool = targetTool,
+            target = target,
+            operationType = SyncOperationType.CREATE,
+            batchId = batchId,
         )
+        val write = try {
+            mcpWriter.update(
+                McpConfigurationWriteRequest(
+                    // 底层写入器按受控根做路径校验；用户级流程明确使用用户根而不是虚拟项目。
+                    projectRoot = normalizedUserHome,
+                    tool = targetTool,
+                    targetPath = target,
+                    server = server,
+                    expectedFileHash = expectedFileHash,
+                    expectedServerHash = null,
+                    backupBatchId = batchId,
+                    backupJobId = batchId,
+                    backupOperationId = auditId,
+                    backupProjectName = "当前用户环境",
+                ),
+            )
+        } catch (error: Exception) {
+            runCatching { userMcpSyncAuditRepository.markFailed(auditId, safeAuditError(error), null, now()) }
+            throw error
+        }
+        try {
+            userMcpSyncAuditRepository.markSucceeded(auditId, write.backupPath, now())
+        } catch (auditError: Exception) {
+            throw IllegalStateException(
+                "用户级 MCP 已补齐，但操作日志未能完成：${safeAuditError(auditError)}",
+                auditError,
+            )
+        }
         return UserConfigurationSyncResult(
             targetTool = targetTool,
             targetPath = target,
@@ -240,6 +290,42 @@ class UserConfigurationSyncService(
             secretReferenceCount = McpSecretRefInspector().references(server).size,
         )
     }
+
+    /** 在用户工具间 MCP 补齐发生任何写入前保存不含正文、密钥和 Hash 的 STARTED 审计。 */
+    private fun createMcpAudit(
+        source: UserConfigurationArtifact,
+        sourceTool: ToolType,
+        targetTool: ToolType,
+        target: Path,
+        operationType: SyncOperationType,
+        batchId: String,
+    ): String {
+        val auditId = UUID.randomUUID().toString()
+        userMcpSyncAuditRepository.create(
+            UserMcpSyncAuditRecord(
+                id = auditId,
+                batchId = batchId,
+                sourceKind = UserMcpSyncSourceKind.USER_TOOL,
+                artifactId = null,
+                activeVersionId = null,
+                serverName = source.name,
+                sourceTool = sourceTool,
+                targetTool = targetTool,
+                targetPath = target,
+                operationType = operationType,
+                status = UserMcpSyncAuditStatus.STARTED,
+                createdAt = now(),
+                completedAt = null,
+                backupPath = null,
+                errorMessage = null,
+            ),
+        )
+        return auditId
+    }
+
+    /** 错误审计只保留有界摘要，禁止第三方解析异常或路径内容无限进入 SQLite。 */
+    private fun safeAuditError(error: Throwable): String =
+        (error.message ?: error::class.simpleName ?: "未知错误").take(MAX_SAFE_AUDIT_ERROR_LENGTH)
 
     /** 在任何 IO 前检查来源类型、工具关系和用户目录边界。 */
     private fun validateSourceAndTarget(
@@ -263,9 +349,20 @@ class UserConfigurationSyncService(
         }
     }
 
-    private companion object {
+    companion object {
         /** 目录型 Agent Skill 的协议入口。 */
-        const val SKILL_DESCRIPTOR = "SKILL.md"
+        private const val SKILL_DESCRIPTOR = "SKILL.md"
+
+        /** 与其它独立操作审计一致的安全错误摘要长度上限。 */
+        private const val MAX_SAFE_AUDIT_ERROR_LENGTH = 500
+
+        /** 使用当前应用数据库构造生产服务；用户级 MCP 操作必须持久化到独立审计表。 */
+        fun createDefault(): UserConfigurationSyncService {
+            val database = SqliteDatabase(AppPaths.databasePath())
+            return UserConfigurationSyncService(
+                userMcpSyncAuditRepository = SqliteUserMcpSyncAuditRepository(database),
+            )
+        }
     }
 }
 

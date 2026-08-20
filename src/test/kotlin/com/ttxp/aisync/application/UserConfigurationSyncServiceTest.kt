@@ -5,9 +5,13 @@ import com.ttxp.aisync.domain.CodexSkillDirectory
 import com.ttxp.aisync.domain.CursorSkillDirectory
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.domain.UserConfigurationArtifact
+import com.ttxp.aisync.domain.UserMcpSyncAuditStatus
+import com.ttxp.aisync.domain.UserMcpSyncSourceKind
 import com.ttxp.aisync.infrastructure.FileHasher
 import com.ttxp.aisync.infrastructure.McpConfigurationParser
 import com.ttxp.aisync.infrastructure.McpSafeConfigurationWriter
+import com.ttxp.aisync.infrastructure.database.SqliteDatabase
+import com.ttxp.aisync.infrastructure.database.SqliteUserMcpSyncAuditRepository
 import java.nio.file.Files
 import kotlin.io.path.createDirectories
 import kotlin.io.path.createTempDirectory
@@ -89,9 +93,12 @@ class UserConfigurationSyncServiceTest {
             source.writeText(
                 """{"mcpServers":{"github":{"command":"node","args":["server.js"],"env":{"TOKEN":"plain-secret"}}}}""",
             )
+            val database = SqliteDatabase(userHome.resolve("data/sync.db"))
+            val audits = SqliteUserMcpSyncAuditRepository(database)
             val service = UserConfigurationSyncService(
                 userHome = userHome,
                 mcpWriter = McpSafeConfigurationWriter(backupRoot = userHome.resolve(".backups")),
+                userMcpSyncAuditRepository = audits,
             )
             val artifact = UserConfigurationArtifact(
                 name = "github",
@@ -102,7 +109,7 @@ class UserConfigurationSyncServiceTest {
                 recognitionReason = "测试 Cursor 用户 MCP",
             )
 
-            val result = service.synchronize(artifact, ToolType.CODEX)
+            val result = service.synchronize(artifact, ToolType.CODEX, batchId = "cross-tool-mcp")
             val target = userHome.resolve(".codex/config.toml")
             val parsed = McpConfigurationParser().parse(ToolType.CODEX, target)
 
@@ -111,6 +118,58 @@ class UserConfigurationSyncServiceTest {
             assertEquals("github", parsed.document.servers.single().name)
             assertTrue(target.readText().contains("plain-secret"))
             assertTrue(target.readText().contains("TOKEN"))
+            val audit = audits.listByBatchId("cross-tool-mcp").single()
+            assertEquals(UserMcpSyncSourceKind.USER_TOOL, audit.sourceKind)
+            assertEquals(UserMcpSyncAuditStatus.SUCCEEDED, audit.status)
+            assertEquals(ToolType.CURSOR, audit.sourceTool)
+            assertEquals(ToolType.CODEX, audit.targetTool)
+            assertFalse(
+                String(Files.readAllBytes(database.databasePath), Charsets.ISO_8859_1).contains("plain-secret"),
+                "用户级 MCP 审计不得把 Literal 密钥值写入 SQLite",
+            )
+        } finally {
+            userHome.toFile().deleteRecursively()
+        }
+    }
+
+    /**
+     * 场景：用户选择把 Cursor MCP 补齐到 Codex，但 Codex 已存在不同命令的同名 Server。
+     * 预期：拒绝覆盖且目标不变；本次明确执行尝试以 CONFLICT/FAILED 留下不含正文的操作审计。
+     */
+    @Test
+    fun `records failed audit when user mcp target conflicts`() {
+        val userHome = createTempDirectory("user-sync-mcp-conflict")
+        try {
+            val source = userHome.resolve(".cursor").createDirectories().resolve("mcp.json")
+            source.writeText("""{"mcpServers":{"docs":{"command":"source-command"}}}""")
+            val target = userHome.resolve(".codex").createDirectories().resolve("config.toml")
+            target.writeText("[mcp_servers.docs]\ncommand = \"target-command\"\n")
+            val database = SqliteDatabase(userHome.resolve("data/sync.db"))
+            val audits = SqliteUserMcpSyncAuditRepository(database)
+            val service = UserConfigurationSyncService(
+                userHome = userHome,
+                mcpWriter = McpSafeConfigurationWriter(backupRoot = userHome.resolve(".backups")),
+                userMcpSyncAuditRepository = audits,
+            )
+            val artifact = UserConfigurationArtifact(
+                name = "docs",
+                type = ArtifactType.MCP,
+                tools = setOf(ToolType.CURSOR),
+                path = source,
+                contentFingerprint = null,
+                recognitionReason = "测试用户级 MCP 冲突审计",
+            )
+
+            assertFailsWith<IllegalStateException> {
+                service.synchronize(artifact, ToolType.CODEX, batchId = "cross-tool-conflict")
+            }
+
+            assertTrue(target.readText().contains("target-command"))
+            assertFalse(target.readText().contains("source-command"))
+            val audit = audits.listByBatchId("cross-tool-conflict").single()
+            assertEquals(UserMcpSyncAuditStatus.FAILED, audit.status)
+            assertEquals(com.ttxp.aisync.domain.SyncOperationType.CONFLICT, audit.operationType)
+            assertTrue(audit.errorMessage.orEmpty().contains("拒绝自动覆盖"))
         } finally {
             userHome.toFile().deleteRecursively()
         }

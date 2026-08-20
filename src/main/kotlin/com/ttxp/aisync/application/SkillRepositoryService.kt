@@ -198,7 +198,9 @@ class SkillRepositoryService(
             .filter { artifact -> artifact.type == ArtifactType.SKILL }
             .associateBy { artifact -> artifact.normalizedName }
         return skills.associate { skill ->
-            val artifact = centralByName[normalizeName(skill.installName)]
+            // 仓库目录名只负责定位下载内容；中央逻辑身份与导入结果统一取 SKILL.md 的 displayName。
+            // 否则目录名与声明 name 不同时，刚下载成功的 Skill 仍会被错误显示为“未下载”。
+            val artifact = centralByName[normalizeName(skill.displayName)]
             val state = when {
                 artifact == null -> RepositorySkillCentralState.NOT_DOWNLOADED
                 artifact.activeContentHash == skill.contentHash -> RepositorySkillCentralState.CURRENT
