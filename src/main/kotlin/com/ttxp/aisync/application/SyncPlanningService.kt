@@ -531,7 +531,9 @@ class SyncPlanningService(
     private fun buildWarnings(state: SyncState, fileDiffs: List<com.ttxp.aisync.domain.FileDiff>): List<String> = buildList {
         when (state) {
             SyncState.UNMANAGED -> add("目标已有不同内容但没有同步基线；执行本次计划时将默认备份、接管并覆盖。")
-            SyncState.LOCAL_MODIFIED -> add("项目内容相对同步基线已修改，需要人工确认。")
+            SyncState.LOCAL_MODIFIED -> add(
+                "项目内容相对同步基线已修改；默认不执行。确认不再保留项目修改时，可在本条 Skill 中选择强制使用中央版本。",
+            )
             SyncState.CONFLICT -> add(
                 "中央和项目内容都已变化；默认不执行。确认不再保留项目修改时，可在本条 Skill 中选择强制使用中央版本。",
             )

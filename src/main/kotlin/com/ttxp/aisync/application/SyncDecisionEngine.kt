@@ -25,7 +25,8 @@ import com.ttxp.aisync.domain.SyncState
  * 不需要搭建数据库或真实文件才能测试。
  *
  * 任何无法证明可以安全覆盖的场景都返回 [SyncOperationType.CONFLICT]，调用方不得静默转换为更新。
- * 执行层只允许用户对 `UNMANAGED` 的具体订阅作一次性接管授权；真正的本地修改或双边冲突仍阻断。
+ * 执行层允许用户对 `UNMANAGED` 的具体订阅作一次性接管授权；有可信基线和 Diff 证据的 Skill
+ * 本地修改或双边冲突可使用独立的逐项强制覆盖授权，读取失败等无证据冲突仍保持阻断。
  * 这是本类奉行的“保守优先”原则：宁可多打扰用户确认一次，也不能悄悄覆盖已有文件。
  */
 object SyncDecisionEngine {

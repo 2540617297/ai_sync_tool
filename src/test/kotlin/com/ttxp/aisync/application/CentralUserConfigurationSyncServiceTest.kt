@@ -226,6 +226,13 @@ class CentralUserConfigurationSyncServiceTest {
             val unmanaged = service.plan(imported.artifact.id, ArtifactType.MCP, ToolType.CURSOR)
             assertEquals(SyncState.UNMANAGED, unmanaged.state)
             assertTrue(unmanaged.mcpDifferences.isNotEmpty())
+            // 用户级计划的双栏预览只允许携带被选中的同名 Server；共享文件其它内容仍由整文件 Hash
+            // 保护，但不能因查看 Diff 暴露或混入当前 Server 的 canonical 正文。
+            val preview = service.buildMcpDiffPreview(unmanaged)
+            assertTrue(preview.sourceCanonicalText.contains("local-docs"))
+            assertTrue(preview.centralCanonicalText.contains("docs-mcp"))
+            assertFalse(preview.sourceCanonicalText.contains("other-mcp"))
+            assertFalse(preview.sourceCanonicalText.contains("theme"))
             assertFailsWith<IllegalArgumentException> {
                 service.execute(unmanaged, allowUnmanagedOverwrite = false)
             }

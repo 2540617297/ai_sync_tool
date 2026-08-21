@@ -5,6 +5,7 @@ import com.ttxp.aisync.domain.ArtifactSubscription
 import com.ttxp.aisync.domain.ArtifactType
 import com.ttxp.aisync.domain.CentralArtifact
 import com.ttxp.aisync.domain.McpConfigurationDocument
+import com.ttxp.aisync.domain.McpCentralComparison
 import com.ttxp.aisync.domain.McpSyncPlan
 import com.ttxp.aisync.domain.McpSyncPlanOperation
 import com.ttxp.aisync.domain.McpCentralArtifactSummary
@@ -29,6 +30,7 @@ import com.ttxp.aisync.infrastructure.database.SqliteDatabase
 import com.ttxp.aisync.infrastructure.database.SqliteProjectRepository
 import com.ttxp.aisync.infrastructure.database.SqliteSyncSubscriptionRepository
 import java.nio.file.Files
+import java.nio.charset.StandardCharsets
 
 /**
  * 管理 MCP Server 订阅并生成专用的结构化只读计划。
@@ -148,6 +150,84 @@ class McpSyncPlanningService(
         return buildPlansForContexts(
             subscriptionRepository.loadPlanningContexts()
                 .filter { it.subscription.id in subscriptionIds },
+        )
+    }
+
+    /**
+     * 为同步计划中的一条项目级 MCP 操作按需生成单 Server 双栏 Diff。
+     *
+     * 预览不会复用计划阶段缓存的正文，而是重新加载精确订阅上下文，并复核 ACTIVE Revision、中央
+     * canonical Hash、目标路径、共享配置整文件 Hash 与单 Server Hash。任一证据变化都拒绝把新现场
+     * 内容混入旧计划，要求用户重新生成同步计划。两侧正文只包含语义归一化后的当前 Server；共享
+     * 文件中的其它 Server 和顶层字段不会进入窗口，SecretRef 也只保留引用键，不解析实际值。
+     *
+     * @param operation 当前同步确认窗持有的项目级 MCP 操作；订阅 ID、工具和路径必须仍与数据库一致。
+     * @return 左侧为项目当前 Server、右侧为中央 ACTIVE Server 的脱敏 canonical JSON 与字段差异。
+     * @throws IllegalStateException 订阅、Revision、目标文件或 Server 在计划生成后变化时抛出。
+     * @throws IllegalArgumentException 计划身份、路径或 Hash 证据不合法时抛出。
+     * @throws java.io.IOException 文件读取失败时抛出；方法只读，不修改项目文件或同步元数据。
+     */
+    fun buildDiffPreview(operation: McpSyncPlanOperation): McpCentralComparison {
+        val context = subscriptionRepository.loadPlanningContexts()
+            .firstOrNull { candidate ->
+                candidate.artifactType == ArtifactType.MCP &&
+                    candidate.subscription.id == operation.subscriptionId
+            }
+            ?: error("MCP 同步订阅已变化或不存在，请重新生成同步计划。")
+        check(
+            context.subscription.artifactId == operation.artifactId &&
+                context.subscription.targetTool == operation.targetTool &&
+                context.activeVersionId == operation.activeVersionId &&
+                context.centralHash == operation.centralHash,
+        ) {
+            "中央 MCP Revision 或订阅目标已变化，请重新生成同步计划。"
+        }
+
+        val targetPath = McpTargetPathPolicy.resolveInsideProject(
+            context.projectRoot,
+            context.subscription.targetRelativePath,
+        )
+        check(targetPath == operation.targetPath.toAbsolutePath().normalize()) {
+            "MCP 目标路径已变化，请重新生成同步计划。"
+        }
+        val currentFileHash = if (Files.exists(targetPath)) fileHasher.hash(targetPath) else null
+        check(currentFileHash == operation.targetFileHash) {
+            "MCP 共享配置文件已变化，请重新生成同步计划。"
+        }
+
+        val canonicalFile = context.centralStoragePath.resolve("mcp.json")
+        val centralServer = codec.decode(Files.readAllBytes(canonicalFile))
+        check(codec.encode(centralServer).contentHash == operation.centralHash) {
+            "中央 MCP canonical 内容已变化，请重新生成同步计划。"
+        }
+        val targetServer = if (currentFileHash == null) {
+            null
+        } else {
+            parser.parse(operation.targetTool, targetPath).document.servers
+                .firstOrNull { candidate -> candidate.name == centralServer.name }
+        }
+        val currentServerHash = targetServer?.let { server -> codec.encode(server).contentHash }
+        check(currentServerHash == operation.targetServerHash) {
+            "项目 MCP Server 已变化，请重新生成同步计划。"
+        }
+
+        // canonical Diff 使用跨宿主语义归一化结果，避免 enabled=true 等可证明等价的默认投影制造噪声；
+        // Revision 和执行并发安全仍使用上面已经校验的原始完整 Hash，不能被语义指纹替代。
+        val normalizedCentral = semanticFingerprint.normalizeForComparison(centralServer)
+        val normalizedTarget = targetServer?.let(semanticFingerprint::normalizeForComparison)
+        val targetDocument = McpConfigurationDocument(
+            tool = operation.targetTool,
+            sourcePath = targetPath,
+            servers = normalizedTarget?.let(::listOf).orEmpty(),
+            unknownTopLevelFields = emptyMap(),
+        )
+        val centralDocument = targetDocument.copy(servers = listOf(normalizedCentral))
+        return McpCentralComparison(
+            differences = differenceService.compare(targetDocument, centralDocument),
+            sourceCanonicalText = normalizedTarget
+                ?.let { server -> String(codec.encode(server).bytes, StandardCharsets.UTF_8) }
+                .orEmpty(),
+            centralCanonicalText = String(codec.encode(normalizedCentral).bytes, StandardCharsets.UTF_8),
         )
     }
 

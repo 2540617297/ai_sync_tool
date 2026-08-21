@@ -16,7 +16,7 @@ enum class SyncState(val displayName: String) {
     /** 中央内容已变化且项目未相对基线变化，可以生成安全更新操作。 */
     OUTDATED("待更新"),
 
-    /** 中央未变化，但项目目标相对同步基线被本地修改。 */
+    /** 中央未变化，但项目目标相对同步基线被本地修改；Skill 可经逐项明确授权后恢复中央版本。 */
     LOCAL_MODIFIED("本地已修改"),
 
     /** 中央和项目相对同步基线都发生变化；Skill 可经逐项明确授权后以中央版本覆盖。 */
@@ -33,8 +33,9 @@ enum class SyncState(val displayName: String) {
  * 一条订阅在只读计划中的顶层操作类型。
  *
  * `CREATE` 和 `UPDATE` 仅是预览建议；真实执行仍必须经过用户确认和执行器二次校验。
- * `CONFLICT` 默认禁止执行；`UNMANAGED` 可由用户对具体订阅明确授权“接管并覆盖”，真正的 Skill
- * 双边冲突可使用另一项逐条强制覆盖授权。两类授权不得互相借用，读取失败也不能降级为覆盖。
+ * `CONFLICT` 默认禁止执行；`UNMANAGED` 可由用户对具体订阅明确授权“接管并覆盖”，有可信基线的
+ * Skill 本地修改或双边冲突可使用另一项逐条强制覆盖授权。两类授权不得互相借用，读取失败也不能
+ * 降级为覆盖。
  */
 enum class SyncOperationType {
     CREATE,
@@ -157,15 +158,17 @@ data class SyncPlanOperation(
 )
 
 /**
- * 判断一条 Skill 计划是否为可由用户逐项强制覆盖的真实双边冲突。
+ * 判断一条 Skill 计划是否为可由用户逐项强制覆盖的可证明受管冲突。
  *
- * `CONFLICT` 状态也承载中央目录未刷新、目标读取失败和 Diff 失败等不可覆盖错误，所以必须同时要求
- * 真实目标 Hash、可信基线以及可展示的文件差异。该判断只定义授权候选，执行器仍会在写盘前重新规划、
- * 比对全部安全字段并校验项目路径；调用方不得用它跳过删除文件的独立确认。
+ * `LOCAL_MODIFIED` 表示只有项目侧偏离可信基线，`CONFLICT` 表示中央与项目两侧都偏离基线；两者都
+ * 可以在用户明确放弃项目修改时恢复为中央版本。`CONFLICT` 状态还承载中央目录未刷新、目标读取失败和
+ * Diff 失败等不可覆盖错误，所以两种状态都必须同时具备真实目标 Hash、可信基线以及可展示的文件差异。
+ * 该判断只定义授权候选，执行器仍会在写盘前重新规划、比对全部安全字段并校验项目路径；调用方不得
+ * 用它跳过删除文件的独立确认。
  */
 fun SyncPlanOperation.isEligibleConflictOverwrite(): Boolean =
     operationType == SyncOperationType.CONFLICT &&
-        state == SyncState.CONFLICT &&
+        (state == SyncState.LOCAL_MODIFIED || state == SyncState.CONFLICT) &&
         targetHash != null &&
         baselineHash != null &&
         fileDiffs.isNotEmpty()

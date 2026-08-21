@@ -701,9 +701,9 @@ class SyncCenterV2ModelsTest {
     }
 
     /**
-     * 场景：一个 Skill 是具备基线、目标 Hash 和文件 Diff 的真实双边冲突，另一个只是无 Diff 证据的
-     * 读取/规划错误；用户只对前者逐项选择强制使用中央版本。
-     * 预期：只有证据完整且订阅 ID 精确匹配的真实冲突进入执行集合，错误冲突继续保持阻断。
+     * 场景：两个 Skill 分别是证据完整的本地修改和真实双边冲突，另一个只是无 Diff 证据的规划错误；
+     * 用户对三者都尝试选择强制使用中央版本。
+     * 预期：只有证据完整且订阅 ID 精确匹配的受管冲突进入执行集合，错误冲突继续保持阻断。
      */
     @Test
     fun releasesOnlyExplicitlyApprovedProvableSkillConflict() {
@@ -719,6 +719,10 @@ class SyncCenterV2ModelsTest {
                 ),
             ),
         )
+        val provableLocalModified = provableConflict.copy(
+            subscriptionId = "local-modified",
+            state = SyncState.LOCAL_MODIFIED,
+        )
         val unreadableConflict = skillOperation("unreadable", SyncOperationType.CONFLICT, SyncState.CONFLICT)
         val bundle = MixedSyncPlanBundle(
             scopeLabel = "单项目",
@@ -728,7 +732,7 @@ class SyncCenterV2ModelsTest {
                     projectId = "project-1",
                     projectName = "WMS",
                     createdAt = Instant.EPOCH,
-                    operations = listOf(provableConflict, unreadableConflict),
+                    operations = listOf(provableConflict, provableLocalModified, unreadableConflict),
                     warnings = emptyList(),
                 ),
             ),
@@ -739,16 +743,20 @@ class SyncCenterV2ModelsTest {
         val prepared = prepareMixedExecution(
             bundle = bundle,
             mcpSummariesByArtifactId = emptyMap(),
-            conflictOverwriteSkillSubscriptionIds = setOf("provable", "unreadable"),
+            conflictOverwriteSkillSubscriptionIds = setOf("provable", "local-modified", "unreadable"),
         )
 
-        assertEquals(listOf("provable"), prepared.skillPlans.single().operations.map(SyncPlanOperation::subscriptionId))
-        assertEquals(setOf("provable"), prepared.conflictOverwriteSkillSubscriptionIds)
+        assertEquals(
+            listOf("provable", "local-modified"),
+            prepared.skillPlans.single().operations.map(SyncPlanOperation::subscriptionId),
+        )
+        assertEquals(setOf("provable", "local-modified"), prepared.conflictOverwriteSkillSubscriptionIds)
     }
 
     /**
-     * 场景：目标目录不存在的 Skill 是正常 CREATE/MISSING，另一个 Skill 是证据完整的双边冲突。
-     * 预期：创建项绝不显示“强制覆盖项目 Skill”，只有真实可授权冲突显示该控件。
+     * 场景：目标目录不存在的 Skill 是正常 CREATE/MISSING，另两个 Skill 分别是证据完整的本地修改和
+     * 双边冲突。
+     * 预期：创建项绝不显示“强制覆盖项目 Skill”，两种可证明的受管冲突均显示该控件。
      */
     @Test
     fun showsConflictOverwriteControlOnlyForProvableExistingTarget() {
@@ -765,9 +773,14 @@ class SyncCenterV2ModelsTest {
                 ),
             ),
         )
+        val provableLocalModified = provableConflict.copy(
+            subscriptionId = "local-modified",
+            state = SyncState.LOCAL_MODIFIED,
+        )
 
         assertFalse(shouldShowConflictOverwriteControl(missing))
         assertTrue(shouldShowConflictOverwriteControl(provableConflict))
+        assertTrue(shouldShowConflictOverwriteControl(provableLocalModified))
     }
 
     /**

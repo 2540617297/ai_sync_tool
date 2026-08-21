@@ -42,6 +42,8 @@ import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.ui.artifacts.SkillDiffApplyDirection
 import com.ttxp.aisync.ui.artifacts.SkillDiffSideDescriptor
 import com.ttxp.aisync.ui.artifacts.SkillSideBySideFileDiffPanel
+import com.ttxp.aisync.ui.artifacts.DiffFileListResizeHandle
+import com.ttxp.aisync.ui.artifacts.resizeDiffFileListWidth
 
 /**
  * Skill Diff 窗口所需的中立目标描述。
@@ -115,6 +117,8 @@ internal fun SkillSyncDiffWindow(
     var selectedPath by remember(state.target.stableKey, files) {
         mutableStateOf(files?.firstOrNull()?.relativePath)
     }
+    // 宽度只在当前 Diff 目标窗口生命周期内保留；打开另一订阅或用户目标时恢复既有默认布局。
+    var fileListWidth by remember(state.target.stableKey) { mutableStateOf(270.dp) }
     val selectedFile = files?.firstOrNull { file -> file.relativePath == selectedPath }
     val summary = files?.let(::summarizeSkillSyncDiff)
     val dialogState = rememberDialogState(width = 1180.dp, height = 760.dp)
@@ -191,7 +195,7 @@ internal fun SkillSyncDiffWindow(
                     else -> {
                         Row(Modifier.weight(1f).fillMaxWidth()) {
                             LazyColumn(
-                                modifier = Modifier.width(270.dp).fillMaxHeight().background(Color(0xFFFAFAFA)),
+                                modifier = Modifier.width(fileListWidth).fillMaxHeight().background(Color(0xFFFAFAFA)),
                             ) {
                                 items(files, key = SkillVariantFileDiff::relativePath) { file ->
                                     val selected = file.relativePath == selectedPath
@@ -216,7 +220,9 @@ internal fun SkillSyncDiffWindow(
                                     }
                                 }
                             }
-                            Box(Modifier.width(1.dp).fillMaxHeight().background(SyncBorder))
+                            DiffFileListResizeHandle { horizontalDelta ->
+                                fileListWidth = resizeDiffFileListWidth(fileListWidth, horizontalDelta)
+                            }
                             selectedFile?.let { file ->
                                 // 复用制品库“对比所选”的左右对齐、双水平滚动和共同垂直滚动组件。
                                 // 中央在左、项目在右，但写入方向是右→左，所以增删色必须反转。

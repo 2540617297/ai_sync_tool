@@ -778,7 +778,7 @@ private fun SubscriptionListPanel(
  * @param selectionEnabled false 时保留当前选择但禁止在执行期间修改。
  * @param onSelectionChange 用户切换单条订阅是否参与本次同步的回调。
  * @param onRemove 用户点击“×”从本次确认清单移除单条订阅的回调；不删除真实订阅或文件。
- * @param conflictOverwriteSubscriptionIds 已由用户逐项确认“强制使用中央版本”的真实双边冲突订阅。
+ * @param conflictOverwriteSubscriptionIds 已由用户逐项确认“强制使用中央版本”的本地修改或双边冲突订阅。
  * @param onConflictOverwriteChange 强制覆盖授权变化回调；为空时保持旧单类型页面只读阻断语义。
  */
 @Composable

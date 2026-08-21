@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -98,7 +97,7 @@ internal fun resolveSkillDiffLineAction(
 /**
  * 以 IDEA 风格的左右双栏展示同一个 Skill 相对文件。
  *
- * 两侧共用垂直列表以保持行对齐，各自拥有独立水平滚动条；组件只消费已经生成的不可变 Diff，
+ * 两侧共用垂直列表以保持行对齐，并共享水平偏移以便同时观察同一列位置；组件只消费已经生成的不可变 Diff，
  * 不读取文件。制品库副本对比和同步计划预览共用本实现，避免两套布局、滚动和对齐逻辑逐渐分叉。
  */
 @Composable
@@ -109,10 +108,16 @@ internal fun SkillSideBySideFileDiffPanel(
     applyDirection: SkillDiffApplyDirection,
     modifier: Modifier,
 ) {
-    val leftHorizontalState = rememberScrollState()
-    val rightHorizontalState = rememberScrollState()
+    // 切换文件时回到最左侧，避免沿用上一文件的大偏移后让新文件看起来像正文缺失。
+    val horizontalState = remember(file.relativePath) { ScrollState(initial = 0) }
     val verticalState = rememberLazyListState()
     val rows = remember(file) { alignSideBySideLines(file.previewLines) }
+    val horizontalTexts = remember(rows, applyDirection) {
+        skillDiffHorizontalTexts(rows, applyDirection)
+    }
+    // 以左右两侧实际最长正文为共同宽度，保证联动滚动范围完全一致，且不会因字符宽度估算偏大
+    // 在滚动尾部制造空白。额外 10dp 对应正文两侧各 5dp padding。
+    val linkedContentWidth = rememberLinkedDiffTextWidth(horizontalTexts, fontSize = 11.sp) + 10.dp
 
     Column(modifier) {
         Row(modifier = Modifier.fillMaxWidth().height(54.dp).background(Color(0xFFF8FAFC))) {
@@ -145,7 +150,12 @@ internal fun SkillSideBySideFileDiffPanel(
                     modifier = Modifier.fillMaxSize().padding(end = 12.dp),
                 ) {
                     items(rows) { row ->
-                        SideBySideDiffRowView(row, leftHorizontalState, rightHorizontalState, applyDirection)
+                        SideBySideDiffRowView(
+                            row = row,
+                            horizontalState = horizontalState,
+                            applyDirection = applyDirection,
+                            contentWidth = linkedContentWidth,
+                        )
                     }
                 }
                 VerticalScrollbar(
@@ -153,17 +163,11 @@ internal fun SkillSideBySideFileDiffPanel(
                     modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
                 )
             }
-            Row(Modifier.fillMaxWidth().height(12.dp)) {
-                HorizontalScrollbar(
-                    adapter = rememberScrollbarAdapter(leftHorizontalState),
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                )
-                Box(Modifier.width(1.dp).fillMaxHeight().background(SkillDiffBorder))
-                HorizontalScrollbar(
-                    adapter = rememberScrollbarAdapter(rightHorizontalState),
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                )
-            }
+            // 单一滚动条表达“左右联动”；拖动滚动条或在任一正文半栏横向滚动都会同步另一侧。
+            HorizontalScrollbar(
+                adapter = rememberScrollbarAdapter(horizontalState),
+                modifier = Modifier.fillMaxWidth().height(12.dp),
+            )
         }
     }
 }
@@ -205,6 +209,21 @@ internal data class SideBySideDiffRow(
     val rightChanged: Boolean,
     val separator: Boolean = false,
 )
+
+/**
+ * 收集左右两侧最终显示的全部正文，供真实字体宽度测量建立唯一的联动滚动范围。
+ *
+ * 返回顺序固定为每个视觉行的左侧、右侧；变化前缀和上下文缩进均已包含，确保测量对象与 UI 一致。
+ */
+internal fun skillDiffHorizontalTexts(
+    rows: List<SideBySideDiffRow>,
+    applyDirection: SkillDiffApplyDirection,
+): List<String> = rows.flatMap { row ->
+    listOf(
+        renderSkillDiffSideText(row, isLeft = true, applyDirection),
+        renderSkillDiffSideText(row, isLeft = false, applyDirection),
+    )
+}
 
 /**
  * 把统一 Diff 行转换成左右对齐行。
@@ -258,13 +277,13 @@ internal fun alignSideBySideLines(lines: List<SkillVariantLineDiff>): List<SideB
     }
 }
 
-/** 渲染一条左右对齐行；两个内容区分别绑定自己的水平滚动状态。 */
+/** 渲染一条左右对齐行；两个内容区绑定同一个水平滚动状态，实现列位置联动。 */
 @Composable
 private fun SideBySideDiffRowView(
     row: SideBySideDiffRow,
-    leftHorizontalState: ScrollState,
-    rightHorizontalState: ScrollState,
+    horizontalState: ScrollState,
     applyDirection: SkillDiffApplyDirection,
+    contentWidth: androidx.compose.ui.unit.Dp,
 ) {
     Row(modifier = Modifier.fillMaxWidth()) {
         DiffSideLine(
@@ -274,7 +293,8 @@ private fun SideBySideDiffRowView(
             separator = row.separator,
             isLeft = true,
             applyDirection = applyDirection,
-            horizontalState = leftHorizontalState,
+            horizontalState = horizontalState,
+            contentWidth = contentWidth,
             modifier = Modifier.weight(1f),
         )
         Box(Modifier.width(1.dp).height(22.dp).background(SkillDiffBorder))
@@ -285,7 +305,8 @@ private fun SideBySideDiffRowView(
             separator = row.separator,
             isLeft = false,
             applyDirection = applyDirection,
-            horizontalState = rightHorizontalState,
+            horizontalState = horizontalState,
+            contentWidth = contentWidth,
             modifier = Modifier.weight(1f),
         )
     }
@@ -306,6 +327,7 @@ private fun DiffSideLine(
     isLeft: Boolean,
     applyDirection: SkillDiffApplyDirection,
     horizontalState: ScrollState,
+    contentWidth: androidx.compose.ui.unit.Dp,
     modifier: Modifier,
 ) {
     val lineAction = resolveSkillDiffLineAction(changed, isLeft, applyDirection)
@@ -327,23 +349,54 @@ private fun DiffSideLine(
             maxLines = 1,
             textAlign = TextAlign.End,
         )
-        Text(
-            when {
-                separator -> text.orEmpty()
-                text == null -> ""
-                lineAction == SkillDiffLineAction.ADD -> "+ $text"
-                lineAction == SkillDiffLineAction.REMOVE -> "− $text"
-                else -> "  $text"
-            },
-            modifier = Modifier.weight(1f).horizontalScroll(horizontalState).padding(horizontal = 5.dp),
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
-            softWrap = false,
-            color = when {
-                lineAction == SkillDiffLineAction.ADD -> Color(0xFF166534)
-                lineAction == SkillDiffLineAction.REMOVE -> Color(0xFF991B1B)
-                else -> Color(0xFF334155)
-            },
-        )
+        // 每一行的滚动视口仍占满当前半栏，但左右正文都使用全文件实际最长行的共同宽度。这样所有
+        // 可见行会报告相同 maxValue，任一侧产生的水平偏移也能无损应用到另一侧。
+        Box(modifier = Modifier.weight(1f).fillMaxHeight().horizontalScroll(horizontalState)) {
+            Text(
+                renderSkillDiffSideText(
+                    text = text,
+                    separator = separator,
+                    lineAction = lineAction,
+                ),
+                modifier = Modifier.width(contentWidth).padding(horizontal = 5.dp),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                softWrap = false,
+                maxLines = 1,
+                color = when {
+                    lineAction == SkillDiffLineAction.ADD -> Color(0xFF166534)
+                    lineAction == SkillDiffLineAction.REMOVE -> Color(0xFF991B1B)
+                    else -> Color(0xFF334155)
+                },
+            )
+        }
     }
+}
+
+/** 使用指定侧的变化语义生成最终展示文本；宽度计算与 UI 必须共用该函数。 */
+private fun renderSkillDiffSideText(
+    row: SideBySideDiffRow,
+    isLeft: Boolean,
+    applyDirection: SkillDiffApplyDirection,
+): String {
+    val text = if (isLeft) row.leftText else row.rightText
+    val changed = if (isLeft) row.leftChanged else row.rightChanged
+    return renderSkillDiffSideText(
+        text = text,
+        separator = row.separator,
+        lineAction = resolveSkillDiffLineAction(changed, isLeft, applyDirection),
+    )
+}
+
+/** 生成一侧行正文，保留现有新增/删除前缀和空白上下文缩进。 */
+private fun renderSkillDiffSideText(
+    text: String?,
+    separator: Boolean,
+    lineAction: SkillDiffLineAction,
+): String = when {
+    separator -> text.orEmpty()
+    text == null -> ""
+    lineAction == SkillDiffLineAction.ADD -> "+ $text"
+    lineAction == SkillDiffLineAction.REMOVE -> "− $text"
+    else -> "  $text"
 }

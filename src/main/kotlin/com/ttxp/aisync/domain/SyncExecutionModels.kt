@@ -167,15 +167,16 @@ data class SyncExecutionResult(
  *
  * 授权只存在于当前内存调用，不持久化为以后可复用的“永久放行”。两类覆盖都精确到订阅 ID，
  * 而目标 Hash、中央 Hash 和 Revision 仍由对应 SyncPlan 固定并在 move 前二次校验，因此用户确认后
- * 目标再次变化时依然会以过期计划失败。真正的双边冲突覆盖只对 Skill 目录替换协议开放；MCP 与
- * Rule 共享容器仍必须保留各自更严格的局部合并安全门。
+ * 目标再次变化时依然会以过期计划失败。受管 Skill 的本地修改和双边冲突覆盖只对 Skill 目录替换
+ * 协议开放；MCP 与 Rule 共享容器仍必须保留各自更严格的局部合并安全门。
  *
  * @property confirmDeletes 最终“是否执行”确认是否同时接受删除目标中中央快照不存在的文件；当前
  * 产品 UI 在用户确认整份计划后默认传 true，字段继续作为非 UI 调用方和执行器的安全边界。
  * @property unmanagedOverwriteSubscriptionIds 允许“接管并覆盖”的 UNMANAGED 订阅 ID；不能用于
- * LOCAL_MODIFIED、真正的双边 CONFLICT 或读取失败操作。
+ * LOCAL_MODIFIED、双边 CONFLICT 或读取失败操作。
  * @property conflictOverwriteSubscriptionIds 用户在具体 Skill 行明确选择“强制使用中央版本”后允许
- * 覆盖的双边 CONFLICT 订阅 ID；执行器会拒绝读取失败、中央未刷新、Diff 不可证明以及其它状态。
+ * 覆盖的 LOCAL_MODIFIED 或双边 CONFLICT 订阅 ID；执行器会拒绝读取失败、中央未刷新、Diff 不可证明
+ * 以及其它状态。
  */
 data class SyncExecutionApproval(
     val confirmDeletes: Boolean = false,

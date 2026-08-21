@@ -11,9 +11,10 @@ import com.ttxp.aisync.infrastructure.GitHubApplicationReleaseClient
 /**
  * 编排当前版本读取、GitHub 最新正式版查询和版本判断。
  *
- * 服务只读公开 Release 元数据，不在启动时自动调用，也不下载或执行 MSI。页面必须在 IO 调度器调用
- * [checkForUpdates]；网络和解析异常会转换为 [ApplicationUpdateCheckResult.Failed]，因此检查失败不会
- * 阻断应用启动、项目扫描或同步操作。实例无可变缓存，可由指南和设置页共享。
+ * 服务只读公开 Release 元数据，不下载或执行 MSI。根组件在每次进入主界面后通过独立 IO 协程调用
+ * [checkForUpdates]，指南与设置页复用同一会话结果并允许手动重试；网络和解析异常会转换为
+ * [ApplicationUpdateCheckResult.Failed]，因此检查失败不会阻断应用启动、项目扫描或同步操作。实例
+ * 无可变缓存，检查频率和并发去重均由 UI 会话层负责。
  *
  * @param currentVersionLoader 当前安装包版本读取函数；生产环境来自 Gradle 生成资源。
  * @param latestReleaseLoader 最新正式 Release 读取函数；生产环境访问固定 GitHub API。

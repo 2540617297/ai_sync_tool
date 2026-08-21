@@ -64,6 +64,7 @@ import com.ttxp.aisync.application.OperationsDashboardService
 import com.ttxp.aisync.domain.AppColorPreset
 import com.ttxp.aisync.domain.ApplicationSettings
 import com.ttxp.aisync.domain.ApplicationSettingsUpdateResult
+import com.ttxp.aisync.domain.ApplicationUpdateCheckResult
 import com.ttxp.aisync.domain.CodexSkillDirectory
 import com.ttxp.aisync.domain.CursorSkillDirectory
 import com.ttxp.aisync.domain.TextScalePolicy
@@ -99,6 +100,9 @@ private val SettingsWarningText = Color(0xFF9A5B0A)
  * @param historyCleanupService 只清理稳定终态操作日志及其独占备份的封闭应用服务。
  * @param operationsService 恢复关注项查询和受约束恢复编排服务。
  * @param updateService 只读检查公开 GitHub 正式 Release 的应用服务，不下载或安装 MSI。
+ * @param updateResult 当前进程共享的最近一次启动或手动更新检查结果。
+ * @param isUpdateChecking 是否已有更新检查正在执行，用于禁用重复请求。
+ * @param onUpdateCheckRequested 用户主动重新检查时的根组件回调。
  * @param isActive 设置页当前是否为可见一级页面。页面被保留但隐藏时必须释放非业务浮层状态，避免
  * 窗口级 Popup 在 0×0 页面之外继续参与命中测试。
  * @param onSettingsChanged 外观、数据根或 Skill 目标策略保存成功后的根状态回调。
@@ -111,6 +115,9 @@ fun ApplicationSettingsScreen(
     historyCleanupService: ApplicationHistoryCleanupService,
     operationsService: OperationsDashboardService,
     updateService: ApplicationUpdateService,
+    updateResult: ApplicationUpdateCheckResult?,
+    isUpdateChecking: Boolean,
+    onUpdateCheckRequested: () -> Unit,
     isActive: Boolean = true,
     onSettingsChanged: (ApplicationSettings) -> Unit,
     onExitRequested: () -> Unit,
@@ -674,11 +681,13 @@ fun ApplicationSettingsScreen(
 
         SettingsSection(
             title = "应用更新",
-            description = "手动检查公开 GitHub 仓库的最新正式版本；发现新版后可打开 MSI 下载或发布页。",
+            description = "应用启动时后台检查公开 GitHub 仓库的最新正式版本；也可手动重试并打开 MSI 下载或发布页。",
         ) {
             ApplicationUpdatePanel(
                 service = updateService,
-                automaticCheck = false,
+                result = updateResult,
+                isChecking = isUpdateChecking,
+                onCheckRequested = onUpdateCheckRequested,
             )
         }
 

@@ -542,6 +542,40 @@ fun ManagedMcpLibraryContent(
     }
 
     /**
+     * 执行项目页同款“全部刷新”，并按刷新后的扫描缓存重载 MCP 项目关系。
+     *
+     * 该入口仅由刷新按钮右侧下拉菜单触发；左侧主刷新仍保持原先的中央/用户级读取和 MCP Hash
+     * 变化检测语义。全量项目刷新逐项目替换扫描缓存，不写项目 MCP 配置，也不会自动执行中央同步。
+     */
+    fun refreshAllProjectsFromMcpLibrary() {
+        if (isBusy) return
+        scope.launch {
+            isBusy = true
+            isRefreshing = true
+            statusMessage = null
+            errorMessage = null
+            pendingLibraryProjectRefreshChanges = emptyList()
+            runCatching {
+                withContext(Dispatchers.IO) { projectWorkspaceService.refreshAll() }
+            }.onSuccess { result ->
+                if (result.refreshedCount > 0) {
+                    onProjectScanCacheChanged()
+                }
+                val reloadFailure = runCatching { reload(selectedId) }.exceptionOrNull()
+                if (reloadFailure == null) {
+                    statusMessage = artifactProjectRefreshAllMessage(result, "MCP")
+                } else {
+                    errorMessage = "项目扫描缓存已刷新，但 MCP 项目关系列表重载失败：${reloadFailure.message ?: "未知错误"}"
+                }
+            }.onFailure { error ->
+                errorMessage = error.message ?: "项目-全部刷新失败。"
+            }
+            isRefreshing = false
+            isBusy = false
+        }
+    }
+
+    /**
      * 使用最新 SQLite 扫描缓存打开项目发现弹窗。
      *
      * 即使页面激活时已经加载过，也在用户点击按钮的时刻重新查询一次，覆盖“项目文件删除后刚完成
@@ -1215,9 +1249,12 @@ fun ManagedMcpLibraryContent(
                 OutlinedButton(onClick = { chooseMcpFile()?.let(::prepareFileImport) }, enabled = !isBusy) {
                     Text("导入 MCP")
                 }
-                OutlinedButton(onClick = ::refreshLibrary, enabled = !isBusy) {
-                    Text(if (isRefreshing) "刷新中…" else "刷新")
-                }
+                ArtifactRefreshSplitButton(
+                    isBusy = isBusy,
+                    isRefreshing = isRefreshing,
+                    onPrimaryRefresh = ::refreshLibrary,
+                    onRefreshAllProjects = ::refreshAllProjectsFromMcpLibrary,
+                )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 FilterMenu(

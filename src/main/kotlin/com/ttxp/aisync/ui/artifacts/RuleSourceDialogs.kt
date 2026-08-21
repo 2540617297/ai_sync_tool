@@ -1,6 +1,9 @@
 package com.ttxp.aisync.ui.artifacts
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.HorizontalScrollbar
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -8,13 +11,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -24,6 +30,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -143,7 +151,8 @@ private fun ruleDiffSummary(diff: RuleContentDiff): String = when {
  * Rule 专用左右对齐 Diff 主体。
  *
  * [RuleContentDiff.lines] 已由应用服务完成 LCS、上下文裁剪和安全上限控制；UI 只把每个逻辑变化行
- * 投影为固定双栏槽位。删除行右侧留空、新增行左侧留空，从而保持变化方向清晰。
+ * 投影为固定双栏槽位。删除行右侧留空、新增行左侧留空，从而保持变化方向清晰。左右正文共享同一
+ * 水平偏移和实际最长行宽度，便于在长行中持续对照相同列位置。
  */
 @Composable
 internal fun RuleSideBySideDiff(diff: RuleContentDiff, modifier: Modifier) {
@@ -160,9 +169,31 @@ internal fun RuleSideBySideDiff(diff: RuleContentDiff, modifier: Modifier) {
             diff.lines.isEmpty() -> Box(Modifier.fillMaxSize().padding(16.dp)) {
                 Text("来源与中央 ACTIVE 内容一致。", color = Color(0xFF16803C), fontSize = 12.sp)
             }
-            else -> LazyColumn(Modifier.fillMaxSize()) {
-                items(diff.lines) { line ->
-                    RuleDiffRow(line)
+            else -> {
+                val horizontalState = remember(diff.lines) { ScrollState(initial = 0) }
+                val verticalState = rememberLazyListState()
+                val horizontalTexts = remember(diff.lines) { ruleDiffHorizontalTexts(diff.lines) }
+                val linkedContentWidth = rememberLinkedDiffTextWidth(horizontalTexts, fontSize = 10.sp)
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        LazyColumn(
+                            state = verticalState,
+                            modifier = Modifier.fillMaxSize().padding(end = 12.dp),
+                        ) {
+                            items(diff.lines) { line ->
+                                RuleDiffRow(line, horizontalState, linkedContentWidth)
+                            }
+                        }
+                        VerticalScrollbar(
+                            adapter = rememberScrollbarAdapter(verticalState),
+                            modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+                        )
+                    }
+                    // Rule 与 Skill 二级 Diff 统一采用单一底部滚动条，明确表示左右两栏联动。
+                    HorizontalScrollbar(
+                        adapter = rememberScrollbarAdapter(horizontalState),
+                        modifier = Modifier.fillMaxWidth().height(12.dp),
+                    )
                 }
             }
         }
@@ -171,7 +202,11 @@ internal fun RuleSideBySideDiff(diff: RuleContentDiff, modifier: Modifier) {
 
 /** 单条差异行；两侧共享固定高度，保证行号和正文严格水平对齐。 */
 @Composable
-private fun RuleDiffRow(line: RuleContentDiffLine) {
+private fun RuleDiffRow(
+    line: RuleContentDiffLine,
+    horizontalState: ScrollState,
+    contentWidth: androidx.compose.ui.unit.Dp,
+) {
     if (line.type == RuleContentDiffLineType.SEPARATOR) {
         Text(
             line.text,
@@ -190,6 +225,8 @@ private fun RuleDiffRow(line: RuleContentDiffLine) {
             marker = if (line.type == RuleContentDiffLineType.REMOVED) "−" else " ",
             text = line.text.takeIf { leftVisible }.orEmpty(),
             background = if (line.type == RuleContentDiffLineType.REMOVED) Color(0xFFFFE4E6) else Color(0xFFF8FAFC),
+            horizontalState = horizontalState,
+            contentWidth = contentWidth,
             modifier = Modifier.weight(1f),
         )
         RuleDiffCell(
@@ -197,6 +234,8 @@ private fun RuleDiffRow(line: RuleContentDiffLine) {
             marker = if (line.type == RuleContentDiffLineType.ADDED) "+" else " ",
             text = line.text.takeIf { rightVisible }.orEmpty(),
             background = if (line.type == RuleContentDiffLineType.ADDED) Color(0xFFDCFCE7) else Color(0xFFF8FAFC),
+            horizontalState = horizontalState,
+            contentWidth = contentWidth,
             modifier = Modifier.weight(1f),
         )
     }
@@ -209,6 +248,8 @@ private fun RuleDiffCell(
     marker: String,
     text: String,
     background: Color,
+    horizontalState: ScrollState,
+    contentWidth: androidx.compose.ui.unit.Dp,
     modifier: Modifier,
 ) {
     Row(modifier.background(background).padding(vertical = 4.dp)) {
@@ -231,14 +272,34 @@ private fun RuleDiffCell(
             fontSize = 10.sp,
             fontWeight = FontWeight.Bold,
         )
-        Text(
-            text,
-            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-            fontFamily = FontFamily.Monospace,
-            fontSize = 10.sp,
-            softWrap = false,
-            maxLines = 1,
-        )
+        Box(modifier = Modifier.weight(1f).horizontalScroll(horizontalState)) {
+            Text(
+                text,
+                modifier = Modifier.width(contentWidth),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                softWrap = false,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/**
+ * 收集 Rule 双栏中实际可见的正文，供真实字体测量建立左右共同滚动范围。
+ * 删除行只进入左侧、新增行只进入右侧，上下文进入两侧；分隔提示横跨整行，不参与正文列滚动。
+ */
+internal fun ruleDiffHorizontalTexts(lines: List<RuleContentDiffLine>): List<String> = buildList {
+    lines.forEach { line ->
+        when (line.type) {
+            RuleContentDiffLineType.REMOVED -> add(line.text)
+            RuleContentDiffLineType.ADDED -> add(line.text)
+            RuleContentDiffLineType.CONTEXT -> {
+                add(line.text)
+                add(line.text)
+            }
+            RuleContentDiffLineType.SEPARATOR -> Unit
+        }
     }
 }
 

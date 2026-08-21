@@ -48,6 +48,9 @@ import com.ttxp.aisync.domain.SyncState
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.domain.isEligibleConflictOverwrite
 import com.ttxp.aisync.ui.sync.RuleSyncDiffWindow
+import com.ttxp.aisync.ui.sync.McpSyncDiffTarget
+import com.ttxp.aisync.ui.sync.McpSyncDiffWindow
+import com.ttxp.aisync.ui.sync.McpSyncDiffWindowState
 import com.ttxp.aisync.ui.sync.SyncConflict
 import com.ttxp.aisync.ui.sync.SyncPending
 import com.ttxp.aisync.ui.sync.SyncPlanConfirmationWindow
@@ -169,6 +172,8 @@ private fun CentralUserSyncPlan.selectionKey(): MixedPlanItemKey =
  * @param executionError 最近一次执行错误；失败时窗口保持打开并展示该摘要。
  * @param loadSkillDiffPreview 用户点击 Skill 操作“查看 Diff”时的按需只读加载器；不改变任何执行授权。
  * @param loadUserSkillDiffPreview 用户点击用户级 Skill“查看 Diff”时的按需只读加载器。
+ * @param loadMcpDiffPreview 用户点击项目级 MCP 操作“查看 Diff”时的旧计划证据复核加载器。
+ * @param loadUserMcpDiffPreview 用户点击用户级 MCP 操作“查看 Diff”时的完整重规划加载器。
  * @param onConfirm 用户确认后的安全计划回调。
  * @param onDismiss 用户取消确认窗口的回调。
  */
@@ -180,12 +185,15 @@ internal fun MixedSyncPlanDialog(
     executionError: String?,
     loadSkillDiffPreview: suspend (SyncPlanOperation) -> List<com.ttxp.aisync.domain.SkillVariantFileDiff>,
     loadUserSkillDiffPreview: suspend (CentralUserSyncPlan) -> List<com.ttxp.aisync.domain.SkillVariantFileDiff>,
+    loadMcpDiffPreview: suspend (McpSyncPlanOperation) -> com.ttxp.aisync.domain.McpCentralComparison,
+    loadUserMcpDiffPreview: suspend (CentralUserSyncPlan) -> com.ttxp.aisync.domain.McpCentralComparison,
     onConfirm: (PreparedMixedExecution) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var validateMcpWithCli by remember(bundle) { mutableStateOf(false) }
     var conflictOverwriteSkillSubscriptionIds by remember(bundle) { mutableStateOf<Set<String>>(emptySet()) }
     var skillDiffState by remember(bundle) { mutableStateOf<SkillSyncDiffWindowState?>(null) }
+    var mcpDiffState by remember(bundle) { mutableStateOf<McpSyncDiffWindowState?>(null) }
     var ruleDiffOperation by remember(bundle) { mutableStateOf<com.ttxp.aisync.domain.RuleSyncPlanOperation?>(null) }
     var selectedItemKeys by remember(bundle) {
         mutableStateOf(defaultSelectedMixedPlanItemKeys(bundle))
@@ -400,7 +408,7 @@ internal fun MixedSyncPlanDialog(
                                 onRemove = ::removeItem,
                                 modifier = Modifier.fillMaxWidth(),
                                 embeddedInParentScroll = true,
-                                onViewSkillDiff = { plan ->
+                                onViewDiff = { plan ->
                                     val target = SkillSyncDiffTarget(
                                         stableKey = "user:${plan.artifactId}:${plan.targetTool.name}",
                                         artifactName = plan.artifactName,
@@ -470,7 +478,7 @@ internal fun MixedSyncPlanDialog(
                                         },
                                             forceOverwrite = operation.subscriptionId in conflictOverwriteSkillSubscriptionIds,
                                             // “目标缺失/创建”没有可覆盖的现场；只有具备目标 Hash、可信
-                                            // 基线和 Diff 的真实双边冲突才提供强制覆盖授权控件。
+                                            // 基线和 Diff 的 Skill 本地修改或双边冲突才提供强制覆盖控件。
                                             onForceOverwriteChange = if (shouldShowConflictOverwriteControl(operation)) {
                                                 { checked ->
                                                     if (!isBusy) {
@@ -508,6 +516,33 @@ internal fun MixedSyncPlanDialog(
                                 onRemove = ::removeItem,
                                 modifier = Modifier.fillMaxWidth(),
                                 embeddedInParentScroll = true,
+                                onViewDiff = { plan ->
+                                    val target = McpSyncDiffTarget(
+                                        stableKey = "user:${plan.artifactId}:${plan.targetTool.name}",
+                                        artifactName = plan.artifactName,
+                                        targetTool = plan.targetTool,
+                                        targetPath = requireNotNull(plan.targetPath),
+                                        targetScopeLabel = "当前用户",
+                                        revisionLabel = plan.activeVersionId ?: plan.centralContentHash.take(12),
+                                    )
+                                    mcpDiffState = McpSyncDiffWindowState(target = target)
+                                    coroutineScope.launch {
+                                        runCatching { loadUserMcpDiffPreview(plan) }
+                                            .onSuccess { comparison ->
+                                                if (mcpDiffState?.target?.stableKey == target.stableKey) {
+                                                    mcpDiffState = McpSyncDiffWindowState(target, comparison)
+                                                }
+                                            }
+                                            .onFailure { error ->
+                                                if (mcpDiffState?.target?.stableKey == target.stableKey) {
+                                                    mcpDiffState = McpSyncDiffWindowState(
+                                                        target = target,
+                                                        error = error.message ?: "生成用户级 MCP Diff 失败。",
+                                                    )
+                                                }
+                                            }
+                                    }
+                                },
                             )
                             if (allMcpOperations.isNotEmpty()) {
                                 visibleMcpPlans.forEach { plan ->
@@ -525,6 +560,33 @@ internal fun MixedSyncPlanDialog(
                                                 updateItemSelection(operation.selectionKey(ArtifactType.MCP), checked)
                                             },
                                             onRemove = { removeItem(operation.selectionKey(ArtifactType.MCP)) },
+                                            onViewDiff = {
+                                                val target = McpSyncDiffTarget(
+                                                    stableKey = "project:${operation.subscriptionId}",
+                                                    artifactName = operation.artifactName,
+                                                    targetTool = operation.targetTool,
+                                                    targetPath = operation.targetPath,
+                                                    targetScopeLabel = "项目当前",
+                                                    revisionLabel = operation.activeVersionId,
+                                                )
+                                                mcpDiffState = McpSyncDiffWindowState(target = target)
+                                                coroutineScope.launch {
+                                                    runCatching { loadMcpDiffPreview(operation) }
+                                                        .onSuccess { comparison ->
+                                                            if (mcpDiffState?.target?.stableKey == target.stableKey) {
+                                                                mcpDiffState = McpSyncDiffWindowState(target, comparison)
+                                                            }
+                                                        }
+                                                        .onFailure { error ->
+                                                            if (mcpDiffState?.target?.stableKey == target.stableKey) {
+                                                                mcpDiffState = McpSyncDiffWindowState(
+                                                                    target = target,
+                                                                    error = error.message ?: "生成项目级 MCP Diff 失败。",
+                                                                )
+                                                            }
+                                                        }
+                                                }
+                                            },
                                         )
                                     }
                                 }
@@ -578,6 +640,9 @@ internal fun MixedSyncPlanDialog(
             skillDiffState?.let { state ->
                 SkillSyncDiffWindow(state = state, onDismiss = { skillDiffState = null })
             }
+            mcpDiffState?.let { state ->
+                McpSyncDiffWindow(state = state, onDismiss = { mcpDiffState = null })
+            }
             ruleDiffOperation?.let { operation ->
                 RuleSyncDiffWindow(operation = operation, onDismiss = { ruleDiffOperation = null })
             }
@@ -590,8 +655,8 @@ internal fun MixedSyncPlanDialog(
  *
  * UNMANAGED 随用户对整份计划的最终确认默认进入执行集合，并继续转换为精确订阅 ID 授权；真正的
  * `LOCAL_MODIFIED` 和 `CONFLICT` 不借用该默认接管。只有同时位于
- * [conflictOverwriteSkillSubscriptionIds] 且具备完整 Hash、基线和 Diff 证据的 Skill 双边冲突可进入
- * 执行集合。MCP 缺少 SecretRef/摘要异常、Rule 不兼容/执行协议未开放仍固定阻断。Skill 文件删除也
+ * [conflictOverwriteSkillSubscriptionIds] 且具备完整 Hash、基线和 Diff 证据的 Skill 本地修改或
+ * 双边冲突可进入执行集合。MCP 缺少 SecretRef/摘要异常、Rule 不兼容/执行协议未开放仍固定阻断。Skill 文件删除也
  * 随整份计划的最终确认默认接受，后端继续通过 [PreparedMixedExecution.confirmDeletes] 传递明确授权。
  */
 internal fun prepareMixedExecution(
@@ -681,7 +746,7 @@ internal fun prepareMixedExecution(
  * @param onRemove 用户从本次确认清单移除一项时的回调，不删除订阅或目标文件。
  * @param modifier 面板尺寸策略。
  * @param embeddedInParentScroll 是否由统一计划父容器负责整体滚动；为 `true` 时按内容自然展开。
- * @param onViewSkillDiff 用户级 Skill 按需打开完整只读 Diff 的回调；其它协议保持为空。
+ * @param onViewDiff 当前协议用户级计划按需打开完整只读 Diff 的回调；Rule 保持为空。
  */
 @Composable
 private fun UserTargetPlanPanel(
@@ -692,7 +757,7 @@ private fun UserTargetPlanPanel(
     onRemove: (MixedPlanItemKey) -> Unit,
     modifier: Modifier = Modifier.fillMaxWidth().heightIn(max = 190.dp),
     embeddedInParentScroll: Boolean = false,
-    onViewSkillDiff: ((CentralUserSyncPlan) -> Unit)? = null,
+    onViewDiff: ((CentralUserSyncPlan) -> Unit)? = null,
 ) {
     if (plans.isEmpty()) return
     Column(
@@ -708,7 +773,7 @@ private fun UserTargetPlanPanel(
                     selectionEnabled,
                     onSelectionChange,
                     onRemove,
-                    onViewSkillDiff,
+                    onViewDiff,
                 )
             }
         } else {
@@ -726,7 +791,7 @@ private fun UserTargetPlanPanel(
                         selectionEnabled,
                         onSelectionChange,
                         onRemove,
-                        onViewSkillDiff,
+                        onViewDiff,
                     )
                 }
             }
@@ -742,7 +807,7 @@ private fun UserTargetPlanCard(
     selectionEnabled: Boolean,
     onSelectionChange: (MixedPlanItemKey, Boolean) -> Unit,
     onRemove: (MixedPlanItemKey) -> Unit,
-    onViewSkillDiff: ((CentralUserSyncPlan) -> Unit)?,
+    onViewDiff: ((CentralUserSyncPlan) -> Unit)?,
 ) {
     val itemKey = plan.selectionKey()
     UnifiedPlanOperationCard(
@@ -751,7 +816,9 @@ private fun UserTargetPlanCard(
         selectionEnabled = selectionEnabled,
         onSelectionChange = { checked -> onSelectionChange(itemKey, checked) },
         onRemove = { onRemove(itemKey) },
-        onViewDiff = onViewSkillDiff?.takeIf { plan.fileDiffs.isNotEmpty() }?.let { callback ->
+        onViewDiff = onViewDiff?.takeIf {
+            plan.fileDiffs.isNotEmpty() || plan.artifactType == ArtifactType.MCP
+        }?.let { callback ->
             { callback(plan) }
         },
     )
@@ -800,6 +867,7 @@ private data class UnifiedPlanPresentation(
  * 判断统一计划卡是否应展示 Skill 强制覆盖授权。
  *
  * CREATE/MISSING 没有既有目标可覆盖；读取错误形成的无证据冲突也不能展示一个永远无法生效的控件。
+ * 有可信基线的 LOCAL_MODIFIED 与双边 CONFLICT 均可逐项选择放弃项目修改并恢复中央版本。
  * 该门槛与执行准备阶段共用领域证据判断，避免 UI 与安全过滤规则漂移。
  */
 internal fun shouldShowConflictOverwriteControl(operation: SyncPlanOperation): Boolean =

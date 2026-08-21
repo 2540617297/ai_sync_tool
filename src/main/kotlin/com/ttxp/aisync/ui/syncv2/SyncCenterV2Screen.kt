@@ -1359,6 +1359,16 @@ internal fun SyncCenterV2Screen(
                     centralUserSyncService.buildSkillDiffPreview(plan)
                 }
             },
+            loadMcpDiffPreview = { operation ->
+                withContext(Dispatchers.IO) {
+                    mcpPlanningService.buildDiffPreview(operation)
+                }
+            },
+            loadUserMcpDiffPreview = { plan ->
+                withContext(Dispatchers.IO) {
+                    centralUserSyncService.buildMcpDiffPreview(plan)
+                }
+            },
             onConfirm = ::executePreparedPlans,
             onDismiss = {
                 if (!isBusy) {

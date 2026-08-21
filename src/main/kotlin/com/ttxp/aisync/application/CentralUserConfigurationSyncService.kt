@@ -6,6 +6,7 @@ import com.ttxp.aisync.domain.CursorSkillDirectory
 import com.ttxp.aisync.domain.FileDiff
 import com.ttxp.aisync.domain.ManagedMcpLibraryItem
 import com.ttxp.aisync.domain.McpConfigurationDocument
+import com.ttxp.aisync.domain.McpCentralComparison
 import com.ttxp.aisync.domain.McpDifference
 import com.ttxp.aisync.domain.SkillVariantFileDiff
 import com.ttxp.aisync.domain.SyncOperationType
@@ -38,6 +39,7 @@ import com.ttxp.aisync.infrastructure.database.UserMcpSyncAuditRepository
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.Locale
 import java.util.UUID
@@ -445,6 +447,65 @@ class CentralUserConfigurationSyncService(
             rightPath = target,
             expectedLeftHash = approvedPlan.centralContentHash,
             expectedRightHash = approvedPlan.targetContentHash,
+        )
+    }
+
+    /**
+     * 为用户级 MCP 计划按需生成单 Server 双栏 Diff。
+     *
+     * 方法先完整重规划并要求结果仍等于确认窗中的旧计划，因此中央 ACTIVE Revision、共享配置整文件
+     * Hash、单 Server Hash、兼容性和目标路径任一变化都会拒绝预览。返回正文只包含目标工具当前的
+     * 同名 Server 与中央 Server；Cursor envFile 仍按规划阶段的可证明转换规则比较，SecretRef 不解析
+     * 实际环境变量值。Literal 属于用户明确保留的配置语义，可能显示在窗口中但不会持久化或写日志。
+     *
+     * @param approvedPlan 当前确认窗持有的用户级 MCP 只读计划，目标路径必须位于构造时固定的用户根。
+     * @return 左侧为用户级当前 Server、右侧为中央 ACTIVE Server 的 canonical JSON 与字段差异。
+     * @throws IllegalStateException 中央或用户级目标在计划生成后变化、ACTIVE 内容损坏时抛出。
+     * @throws IllegalArgumentException 计划不是 MCP、目标路径不安全或配置格式不合法时抛出。
+     * @throws java.io.IOException 文件读取失败时抛出；方法不写配置、数据库或审计日志。
+     */
+    fun buildMcpDiffPreview(approvedPlan: CentralUserSyncPlan): McpCentralComparison {
+        require(approvedPlan.artifactType == ArtifactType.MCP) { "只有用户级 MCP 支持 MCP canonical Diff。" }
+        val fresh = plan(approvedPlan.artifactId, approvedPlan.artifactType, approvedPlan.targetTool)
+        check(fresh == approvedPlan) { "用户级目标或中央 MCP 已变化，请重新生成同步计划。" }
+
+        val item = centralArtifactService.listManagedMcps().firstOrNull { candidate ->
+            candidate.artifact.id == approvedPlan.artifactId
+        } ?: error("找不到中央 MCP：${approvedPlan.artifactId}")
+        val centralServer = requireNotNull(item.server) { "中央 MCP 已停用或快照损坏：${approvedPlan.artifactName}" }
+        check(mcpCodec.encode(centralServer).contentHash == approvedPlan.centralContentHash) {
+            "中央 MCP canonical 内容已变化，请重新生成同步计划。"
+        }
+
+        val target = requireNotNull(approvedPlan.targetPath).toAbsolutePath().normalize()
+        safeDirectories.validateTarget(normalizedUserHome, target)
+        val currentServer = if (approvedPlan.targetFileHash == null) {
+            null
+        } else {
+            mcpParser.parse(approvedPlan.targetTool, target).document.servers
+                .firstOrNull { candidate -> candidate.name == centralServer.name }
+        }
+        val comparableCurrent = currentServer?.let { current ->
+            projectCursorEnvFileForComparison(approvedPlan.targetTool, target, current, centralServer)
+        }
+
+        // 视觉 Diff 与状态判断采用同一语义归一化；原始 Server/整文件 Hash 已由 fresh == approvedPlan
+        // 完整证明，不能用这里的归一化 canonical 替代 writer 的并发校验依据。
+        val normalizedCentral = mcpSemanticFingerprint.normalizeForComparison(centralServer)
+        val normalizedCurrent = comparableCurrent?.let(mcpSemanticFingerprint::normalizeForComparison)
+        val currentDocument = McpConfigurationDocument(
+            tool = approvedPlan.targetTool,
+            sourcePath = target,
+            servers = normalizedCurrent?.let(::listOf).orEmpty(),
+            unknownTopLevelFields = emptyMap(),
+        )
+        val centralDocument = currentDocument.copy(servers = listOf(normalizedCentral))
+        return McpCentralComparison(
+            differences = mcpDifferenceService.compare(currentDocument, centralDocument),
+            sourceCanonicalText = normalizedCurrent
+                ?.let { server -> String(mcpCodec.encode(server).bytes, StandardCharsets.UTF_8) }
+                .orEmpty(),
+            centralCanonicalText = String(mcpCodec.encode(normalizedCentral).bytes, StandardCharsets.UTF_8),
         )
     }
 

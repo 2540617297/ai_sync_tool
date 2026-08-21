@@ -9,12 +9,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,6 +30,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
@@ -92,6 +96,7 @@ import com.ttxp.aisync.domain.ArtifactImportChange
 import com.ttxp.aisync.domain.ArtifactRemovalImpact
 import com.ttxp.aisync.domain.ArtifactRevision
 import com.ttxp.aisync.domain.ArtifactType
+import com.ttxp.aisync.domain.BatchRefreshResult
 import com.ttxp.aisync.domain.CentralArtifact
 import com.ttxp.aisync.domain.CentralSkillEditDraft
 import com.ttxp.aisync.domain.McpSourceFilePreview
@@ -170,6 +175,81 @@ private const val MinimumOuterSkillPanelFraction = 0.18f
 private const val MinimumOccurrencePanelFraction = 0.28f
 /** 中央 Skill 编辑器与应用服务共享单文件 512 KiB 上限，任一正文超限时即时禁用统一保存。 */
 private const val CentralSkillEditorMaxBytes = 512 * 1024
+
+/**
+ * 制品库顶部使用的拆分刷新按钮。
+ *
+ * 左侧主按钮保留各页签原有刷新语义；右侧菜单只提供明确的跨项目扫描入口，避免把“刷新制品库”
+ * 和“项目-全部刷新”混成同一个默认动作。两个回调都只由上层应用服务执行，本组件不读取或写入
+ * 项目、用户和中央文件。
+ *
+ * @param isBusy 当前页签是否已有后台任务；为 true 时禁用主按钮和菜单，防止并发刷新覆盖状态提示。
+ * @param isRefreshing 主按钮对应刷新是否正在执行；仅影响主按钮文案，不代表菜单项正在运行。
+ * @param onPrimaryRefresh 点击左侧“刷新”时执行的现有页签刷新逻辑。
+ * @param onRefreshAllProjects 点击右侧下拉菜单时执行项目全量扫描刷新逻辑。
+ */
+@Composable
+internal fun ArtifactRefreshSplitButton(
+    isBusy: Boolean,
+    isRefreshing: Boolean,
+    onPrimaryRefresh: () -> Unit,
+    onRefreshAllProjects: () -> Unit,
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val splitBorder = BorderStroke(1.dp, CardBorder)
+    // 两段按钮共享外边框：相邻侧改为直角，右段向左覆盖 1dp，避免中间出现双倍粗线。
+    val primaryShape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp, topEnd = 0.dp, bottomEnd = 0.dp)
+    val menuShape = RoundedCornerShape(topStart = 0.dp, bottomStart = 0.dp, topEnd = 20.dp, bottomEnd = 20.dp)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedButton(
+            onClick = onPrimaryRefresh,
+            enabled = !isBusy,
+            shape = primaryShape,
+            border = splitBorder,
+        ) {
+            Text(if (isRefreshing) "刷新中…" else "刷新")
+        }
+        Box(modifier = Modifier.offset(x = (-1).dp)) {
+            OutlinedButton(
+                onClick = { menuExpanded = true },
+                enabled = !isBusy,
+                modifier = Modifier.width(38.dp),
+                shape = menuShape,
+                border = splitBorder,
+                contentPadding = PaddingValues(horizontal = 0.dp),
+            ) {
+                Text("▾")
+            }
+            DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                DropdownMenuItem(
+                    text = { Text("项目-全部刷新") },
+                    onClick = {
+                        menuExpanded = false
+                        onRefreshAllProjects()
+                    },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 生成制品库下拉“项目-全部刷新”的统一结果提示。
+ *
+ * @param result 应用服务返回的批量刷新汇总；其中 issues 已经是脱敏问题摘要。
+ * @param relationName 当前制品页签名称，用于说明后续列表已按最新项目扫描缓存重载。
+ * @return 适合状态栏展示的短句；部分失败时只列出前 3 个项目名，避免占满顶部工具区。
+ */
+internal fun artifactProjectRefreshAllMessage(result: BatchRefreshResult, relationName: String): String {
+    val base = "项目-全部刷新完成：成功刷新 ${result.refreshedCount} 个项目"
+    if (result.issues.isEmpty()) {
+        return "$base，$relationName 项目关系已重载。"
+    }
+    val visibleIssues = result.issues.take(3).joinToString("、") { issue -> issue.projectName }
+    val remaining = result.issues.size - 3
+    val suffix = if (remaining > 0) "，另有 $remaining 个项目失败" else ""
+    return "$base；失败项目：$visibleIssues$suffix。"
+}
 
 /** 中央 Skill Markdown 文件的两种视图；预览永远只读，保存仍以 SOURCE 内存正文为准。 */
 private enum class CentralSkillMarkdownView(val displayName: String) {
@@ -1314,6 +1394,34 @@ fun ArtifactLibraryScreen(
     }
 
     /**
+     * 执行项目页同款“全部刷新”，并在完成后重载 Skill 归集和中央列表。
+     *
+     * 该入口专门服务刷新按钮右侧下拉项：它只调用 [ProjectWorkspaceService.refreshAll] 更新项目扫描
+     * 缓存，不扫描中央 Skill 工作目录，也不写任何项目副本。成功刷新至少一个项目时通知其它保留页签
+     * 缓存失效，使 MCP、Rule 和同步中心随后都能读取最新扫描结果。
+     */
+    fun refreshAllProjectsFromSkillLibrary() {
+        if (isBusy) return
+        coroutineScope.launch {
+            isBusy = true
+            errorMessage = null
+            statusMessage = null
+            runCatching {
+                withContext(Dispatchers.IO) { projectWorkspaceService.refreshAll() }
+            }.onSuccess { result ->
+                if (result.refreshedCount > 0) {
+                    onProjectScanCacheChanged()
+                }
+                reload(selectedArtifactId)
+                statusMessage = artifactProjectRefreshAllMessage(result, "Skill")
+            }.onFailure { error ->
+                errorMessage = error.message ?: "项目-全部刷新失败。"
+            }
+            isBusy = false
+        }
+    }
+
+    /**
      * 导入由原生选择器或桌面拖放明确提供的单个 Skill 文件夹/ZIP。
      *
      * @param selectedPath 规范化前的用户选择路径，不可空；接受真实目录、ZIP，或 Skill 内任意普通文件。
@@ -1701,12 +1809,12 @@ fun ArtifactLibraryScreen(
                                 }
                                 Text(if (count > 0) "用户级发现 ($count)" else "用户级发现")
                             }
-                            OutlinedButton(
-                                onClick = ::refreshCentralSkillDirectory,
-                                enabled = !isBusy,
-                            ) {
-                                Text("刷新")
-                            }
+                            ArtifactRefreshSplitButton(
+                                isBusy = isBusy,
+                                isRefreshing = false,
+                                onPrimaryRefresh = ::refreshCentralSkillDirectory,
+                                onRefreshAllProjects = ::refreshAllProjectsFromSkillLibrary,
+                            )
                         }
                     }
 
@@ -3463,6 +3571,8 @@ private fun VariantComparisonDialog(
     var selectedFilePath by remember(comparison) {
         mutableStateOf(comparison.files.firstOrNull()?.relativePath)
     }
+    // 副本对比与同步 Diff 采用同一伸缩边界；比较对象变化时恢复该窗口原有的 230dp 默认宽度。
+    var fileListWidth by remember(comparison) { mutableStateOf(230.dp) }
     val selectedFile = comparison.files.firstOrNull { it.relativePath == selectedFilePath }
     val leftOnlyCount = comparison.files.count { it.changeType == SkillVariantFileChangeType.ONLY_LEFT }
     val modifiedCount = comparison.files.count { it.changeType == SkillVariantFileChangeType.MODIFIED }
@@ -3511,7 +3621,7 @@ private fun VariantComparisonDialog(
                     ) {
                         // 多文件 Skill 仍需文件导航，但把宽度压缩，让左右正文获得主要空间。
                         Surface(
-                            modifier = Modifier.width(230.dp).fillMaxHeight(),
+                            modifier = Modifier.width(fileListWidth).fillMaxHeight(),
                             color = Color(0xFFFAFAFA),
                         ) {
                             LazyColumn(Modifier.fillMaxSize()) {
@@ -3541,7 +3651,9 @@ private fun VariantComparisonDialog(
                                 }
                             }
                         }
-                        Box(Modifier.width(1.dp).fillMaxHeight().background(CardBorder))
+                        DiffFileListResizeHandle { horizontalDelta ->
+                            fileListWidth = resizeDiffFileListWidth(fileListWidth, horizontalDelta)
+                        }
                         selectedFile?.let { file ->
                             SkillSideBySideFileDiffPanel(
                                 file = file,

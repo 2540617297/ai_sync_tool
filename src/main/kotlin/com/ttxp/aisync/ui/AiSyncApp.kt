@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -30,12 +31,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -72,6 +76,7 @@ import com.ttxp.aisync.domain.ArtifactType
 import com.ttxp.aisync.domain.AppPage
 import com.ttxp.aisync.domain.SyncCenterTab
 import com.ttxp.aisync.domain.ApplicationSettings
+import com.ttxp.aisync.domain.ApplicationUpdateCheckResult
 import com.ttxp.aisync.infrastructure.ApplicationSettingsStore
 import com.ttxp.aisync.ui.components.CompactWorkPage
 import com.ttxp.aisync.ui.projects.ProjectScanScreen
@@ -80,10 +85,13 @@ import com.ttxp.aisync.ui.artifacts.ArtifactLibraryNavigationRequest
 import com.ttxp.aisync.ui.operations.OperationLogScreen
 import com.ttxp.aisync.ui.guide.GuideScreen
 import com.ttxp.aisync.ui.settings.ApplicationSettingsScreen
+import com.ttxp.aisync.ui.update.ApplicationUpdateCheckGate
+import com.ttxp.aisync.ui.update.hasAvailableApplicationUpdate
 import com.ttxp.aisync.ui.syncv2.SyncCenterV2Screen
 import com.ttxp.aisync.ui.syncv2.SyncCenterV2Snapshot
 import com.ttxp.aisync.ui.syncv2.loadSyncCenterV2Snapshot
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private val SidebarBackground = Color(0xFFFFFFFF)
@@ -264,10 +272,43 @@ fun AiSyncApp(
     }
     // 历史清理使用封闭范围独立服务：只处理终态日志及其独占备份，不把任意路径删除能力交给 UI。
     val applicationHistoryCleanupService = remember { ApplicationHistoryCleanupService() }
-    // 指南与设置复用同一个只读更新服务；服务不在根组件启动时联网，只有对应入口组合并触发检查时
-    // 才请求固定 GitHub API，因而不会延长项目缓存和中央制品的启动刷新链路。
+    // 指南、设置和侧栏复用同一个只读更新服务。根组件会在独立协程中检查固定 GitHub API；该请求
+    // 不进入项目缓存和中央制品的启动刷新链路，网络故障也不会延长遮罩或阻断业务页面。
     val applicationUpdateService = remember(settingsStore) {
         ApplicationUpdateService.createDefault(settingsStore)
+    }
+    val applicationUpdateCheckGate = remember { ApplicationUpdateCheckGate() }
+    val applicationUpdateScope = rememberCoroutineScope()
+    var applicationUpdateResult by remember(applicationUpdateService) {
+        mutableStateOf<ApplicationUpdateCheckResult?>(null)
+    }
+    var isApplicationUpdateChecking by remember(applicationUpdateService) { mutableStateOf(false) }
+
+    /**
+     * 请求一次会话级更新检查。
+     *
+     * 启动检查和两个页面入口都经过同一原子门闩，确保快速点击或组合时序不会并发访问 GitHub。
+     * 结果只保存在当前进程内存中；失败结果供面板手动重试，不参与启动刷新告警或持久化。
+     */
+    fun requestApplicationUpdateCheck() {
+        if (!applicationUpdateCheckGate.tryEnter()) return
+        isApplicationUpdateChecking = true
+        applicationUpdateScope.launch {
+            try {
+                applicationUpdateResult = withContext(Dispatchers.IO) {
+                    applicationUpdateService.checkForUpdates()
+                }
+            } finally {
+                // 即使根协程被取消也必须释放门闩，否则同一组合仍存活时将无法手动重试。
+                applicationUpdateCheckGate.leave()
+                isApplicationUpdateChecking = false
+            }
+        }
+    }
+
+    // 每次进入主窗口只触发一次后台检查。独立协程不会等待或修改项目/制品统一刷新状态。
+    LaunchedEffect(applicationUpdateService) {
+        requestApplicationUpdateCheck()
     }
     // 数据密集型工作页和横向流程较多的指南使用更小外边距及统一紧凑密度。指南保持与效果图一致
     // 的四节点单行关系；设置页仍保留普通密度，避免说明表单过度收缩。
@@ -327,6 +368,7 @@ fun AiSyncApp(
         ) {
             Sidebar(
                 selectedPage = selectedPage,
+                hasUpdateAvailable = hasAvailableApplicationUpdate(applicationUpdateResult),
                 onPageSelected = ::navigateTo,
             )
 
@@ -357,7 +399,12 @@ fun AiSyncApp(
                 ) { retainedPage ->
                     when (retainedPage) {
                         AppPage.GUIDE -> CompactWorkPage {
-                            GuideScreen(updateService = applicationUpdateService)
+                            GuideScreen(
+                                updateService = applicationUpdateService,
+                                updateResult = applicationUpdateResult,
+                                isUpdateChecking = isApplicationUpdateChecking,
+                                onUpdateCheckRequested = ::requestApplicationUpdateCheck,
+                            )
                         }
 
                         AppPage.PROJECTS -> CompactWorkPage {
@@ -474,6 +521,9 @@ fun AiSyncApp(
                             historyCleanupService = applicationHistoryCleanupService,
                             operationsService = operationsDashboardService,
                             updateService = applicationUpdateService,
+                            updateResult = applicationUpdateResult,
+                            isUpdateChecking = isApplicationUpdateChecking,
+                            onUpdateCheckRequested = ::requestApplicationUpdateCheck,
                             isActive = selectedPage == AppPage.SETTINGS,
                             onSettingsChanged = onApplicationSettingsChanged,
                             onExitRequested = onExitRequested,
@@ -582,12 +632,14 @@ internal fun startupRefreshWarningMessage(
  * 左侧导航栏：纯展示 + 点击回调，本身不持有任何业务状态。
  *
  * @param selectedPage 当前选中页面，用于高亮对应导航项。
+ * @param hasUpdateAvailable 是否已确认存在更高的 GitHub 正式版；仅用于“设置”项右侧感叹号。
  * @param onPageSelected 用户点击某个导航项时的回调；具体“切换页面”的状态变更由调用方
  * （[AiSyncApp]）负责，Sidebar 只负责上报“用户点了哪个页面”。
  */
 @Composable
 private fun Sidebar(
     selectedPage: AppPage,
+    hasUpdateAvailable: Boolean,
     onPageSelected: (AppPage) -> Unit,
 ) {
     Surface(
@@ -639,6 +691,18 @@ private fun Sidebar(
                         color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     )
+                    if (page == AppPage.SETTINGS && hasUpdateAvailable) {
+                        Spacer(Modifier.weight(1f))
+                        Badge(
+                            modifier = Modifier.semantics {
+                                contentDescription = "发现新版本，请进入设置查看应用更新"
+                            },
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ) {
+                            Text("!", fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
         }

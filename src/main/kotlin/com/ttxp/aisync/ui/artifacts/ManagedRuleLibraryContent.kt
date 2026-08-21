@@ -258,6 +258,39 @@ fun ManagedRuleLibraryContent(
         }
     }
 
+    /**
+     * 执行项目页同款“全部刷新”，并按最新扫描缓存重载 Rule 项目关系。
+     *
+     * 该入口仅由刷新按钮右侧下拉菜单触发；左侧主刷新仍保持只刷新 Rule 制品库和用户级标准位置的
+     * 现有语义。项目全量刷新不会写项目 Rule 文件，只替换只读扫描缓存并通知其它保留页面失效。
+     */
+    fun refreshAllProjectsFromRuleLibrary() {
+        if (isBusy) return
+        scope.launch {
+            isBusy = true
+            isRefreshing = true
+            statusMessage = null
+            errorMessage = null
+            runCatching {
+                withContext(Dispatchers.IO) { projectWorkspaceService.refreshAll() }
+            }.onSuccess { result ->
+                if (result.refreshedCount > 0) {
+                    onProjectScanCacheChanged()
+                }
+                val reloadFailure = runCatching { reload(selectedId) }.exceptionOrNull()
+                if (reloadFailure == null) {
+                    statusMessage = artifactProjectRefreshAllMessage(result, "Rule")
+                } else {
+                    errorMessage = "项目扫描缓存已刷新，但 Rule 项目关系列表重载失败：${reloadFailure.message ?: "未知错误"}"
+                }
+            }.onFailure { error ->
+                errorMessage = error.message ?: "项目-全部刷新失败。"
+            }
+            isRefreshing = false
+            isBusy = false
+        }
+    }
+
     /** 把一个可能失败的保存操作包装成统一忙碌、消息和刷新流程。 */
     fun saveDraft(draft: ManagedRuleDraft) {
         scope.launch {
@@ -541,9 +574,12 @@ fun ManagedRuleLibraryContent(
                 ) {
                     Text("导入 Rule")
                 }
-                OutlinedButton(onClick = ::refreshLibrary, enabled = !isBusy) {
-                    Text(if (isRefreshing) "刷新中…" else "刷新")
-                }
+                ArtifactRefreshSplitButton(
+                    isBusy = isBusy,
+                    isRefreshing = isRefreshing,
+                    onPrimaryRefresh = ::refreshLibrary,
+                    onRefreshAllProjects = ::refreshAllProjectsFromRuleLibrary,
+                )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 RuleFilterMenu(

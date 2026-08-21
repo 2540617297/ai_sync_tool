@@ -210,6 +210,68 @@ class McpSyncExecutionServiceTest {
         }
     }
 
+    /**
+     * 场景：同步计划中的 Cursor MCP 与中央命令不同，共享文件还包含其它 Server 和顶层设置。
+     * 预期：按需 Diff 只返回当前 Server 的项目值与中央值；计划生成后即使只修改其它 Server，也因
+     * 整文件 Hash 漂移拒绝继续展示旧计划 Diff，避免把新现场内容混入已经确认的计划。
+     */
+    @Test
+    fun `builds single server diff preview and rejects shared file drift`() {
+        val temp = Files.createTempDirectory("mcp-diff-preview-test")
+        try {
+            val workspace = Files.createDirectories(temp.resolve("workspace"))
+            val source = createProject(workspace.resolve("source"))
+            write(
+                source.resolve(".cursor/mcp.json"),
+                """{"mcpServers":{"database":{"command":"central-command","args":["--readonly"]}}}""",
+            )
+            val target = createProject(workspace.resolve("target"))
+            val targetConfig = target.resolve(".cursor/mcp.json")
+            write(
+                targetConfig,
+                """{"theme":"dark","mcpServers":{"database":{"command":"project-command"},"other":{"command":"keep-command"}}}""",
+            )
+
+            val database = SqliteDatabase(temp.resolve("data/sync.db"))
+            val projects = SqliteProjectRepository(database)
+            val central = SqliteCentralArtifactRepository(database)
+            val subscriptions = SqliteSyncSubscriptionRepository(database)
+            val workspaceService = ProjectWorkspaceService(projects)
+            workspaceService.registerDirectoryAsProject(source, workspace, refreshAfterRegistration = true)
+            val targetProject = workspaceService.registerDirectoryAsProject(
+                target,
+                workspace,
+                refreshAfterRegistration = true,
+            )
+            val centralService = CentralArtifactService(central, CentralRegistryStorage(temp.resolve("registry")))
+            val sourceOccurrence = centralService.listMcpServerOccurrences().single { occurrence ->
+                occurrence.sourcePath.toAbsolutePath().normalize() ==
+                    source.resolve(".cursor/mcp.json").toAbsolutePath().normalize()
+            }
+            val imported = centralService.importLocalMcpServer(sourceOccurrence)
+            val planning = McpSyncPlanningService(projects, central, subscriptions)
+            planning.subscribe(targetProject.id, imported.artifact.id, ToolType.CURSOR)
+            val operation = planning.buildPlan(targetProject.id).operations.single()
+
+            val preview = planning.buildDiffPreview(operation)
+            assertTrue(preview.sourceCanonicalText.contains("project-command"))
+            assertTrue(preview.centralCanonicalText.contains("central-command"))
+            assertFalse(preview.sourceCanonicalText.contains("keep-command"))
+            assertFalse(preview.sourceCanonicalText.contains("theme"))
+            assertTrue(preview.differences.any { difference -> difference.fieldPath == "command" })
+
+            // 其它 Server 不是视觉 Diff 内容，但共享文件仍是 writer 的并发边界，变化后旧计划必须失效。
+            write(
+                targetConfig,
+                """{"theme":"dark","mcpServers":{"database":{"command":"project-command"},"other":{"command":"changed-command"}}}""",
+            )
+            val error = assertFailsWith<IllegalStateException> { planning.buildDiffPreview(operation) }
+            assertTrue(error.message.orEmpty().contains("共享配置文件已变化"))
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
     /** 创建可被自动登记的最小 Maven/IDE 项目。 */
     private fun createProject(root: Path): Path {
         Files.createDirectories(root)

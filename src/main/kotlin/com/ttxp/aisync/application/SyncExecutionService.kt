@@ -159,7 +159,7 @@ class SyncExecutionService(
      * 使用一次确认窗口产生的授权执行多项目批次。
      *
      * @param plans 本次确认的项目级计划，项目 ID 不得重复。
-     * @param approval 仅包含本批次逐项确认的 UNMANAGED 接管和 Skill 双边冲突覆盖授权；分发时会
+     * @param approval 仅包含本批次逐项确认的 UNMANAGED 接管和受管 Skill 冲突覆盖授权；分发时会
      * 缩小到单项目范围，任何不能由当前计划证明的订阅 ID 都会在写盘前被拒绝。
      * @param batchId 混合编排统一批次 ID；null 时在本方法生成。
      * @return 已启动项目结果和首个失败后尚未启动的计划；跨项目不提供文件系统全局事务。
@@ -180,7 +180,7 @@ class SyncExecutionService(
             .filter(SyncPlanOperation::isEligibleConflictOverwrite)
             .mapTo(linkedSetOf(), SyncPlanOperation::subscriptionId)
         require(approval.conflictOverwriteSubscriptionIds.all { it in eligibleConflictOverwrites }) {
-            "强制覆盖授权包含不可安全识别的 Skill 冲突，拒绝执行。"
+            "强制覆盖授权包含不可安全识别的 Skill 本地修改或冲突，拒绝执行。"
         }
         // 一次确认只生成一个展示批次；每个项目仍创建独立 job，并保持原有失败即停止的补偿边界。
         // 上层混合编排传入统一批次；纯 Skill 批量同步仍在此生成一次确认范围的批次 ID。
@@ -241,7 +241,7 @@ class SyncExecutionService(
         val eligibleConflictOverwrites = plan.operations.filter(SyncPlanOperation::isEligibleConflictOverwrite)
             .mapTo(linkedSetOf(), SyncPlanOperation::subscriptionId)
         require(approval.conflictOverwriteSubscriptionIds.all { it in eligibleConflictOverwrites }) {
-            "强制覆盖授权只能用于当前计划中可证明的 Skill 双边冲突。"
+            "强制覆盖授权只能用于当前计划中可证明的 Skill 本地修改或双边冲突。"
         }
         val blockingConflicts = plan.operations.filter { operation ->
             operation.operationType == SyncOperationType.CONFLICT &&

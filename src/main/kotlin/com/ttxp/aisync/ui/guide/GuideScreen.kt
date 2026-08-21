@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindow
 import androidx.compose.ui.window.rememberDialogState
 import com.ttxp.aisync.application.ApplicationUpdateService
+import com.ttxp.aisync.domain.ApplicationUpdateCheckResult
 import com.ttxp.aisync.ui.update.ApplicationUpdatePanel
 import org.jetbrains.skia.Image as SkiaImage
 
@@ -225,7 +226,7 @@ internal val guideTutorials = listOf(
                 location = "同步中心 → 计划确认",
                 action = "先看顶部“可执行 / 冲突 / 待创建 / 本地修改”统计，再按 Skill、MCP、Rule 页签逐项核对目标路径、状态、警告和 Diff。取消勾选可排除执行项，“移除”只移出本次更新范围。全部无误后点击“执行本次计划”并完成最终确认。",
                 result = "执行器会按订阅 ID 重新规划并复核 Hash；验证通过后先备份，再按协议安全写入。完成结果和失败摘要可在“操作日志”查看。",
-                caution = "LOCAL_MODIFIED、CONFLICT 或证据不足时先停止处理，不要把确认当成忽略冲突的快捷方式。",
+                caution = "LOCAL_MODIFIED 或 CONFLICT 默认不执行；只有明确放弃项目修改时才逐项勾选强制覆盖，证据不足仍保持阻断。",
                 illustration = GuideIllustration.PLAN_REVIEW,
             ),
         ),
@@ -281,7 +282,7 @@ internal val guideTutorials = listOf(
             GuideTutorialStep(
                 title = "仅在证据完整时处理",
                 location = "Skill 冲突操作行",
-                action = "只有证据完整的 Skill 双边冲突才可逐项授权中央覆盖；MCP 与 Rule 继续按各自安全门处理。",
+                action = "证据完整的 Skill 本地修改或双边冲突可逐项授权中央覆盖；MCP 与 Rule 继续按各自安全门处理。",
                 result = "授权与订阅、实时 Hash、基线和 Diff 绑定，执行前仍会重新规划。",
                 illustration = GuideIllustration.PLAN_REVIEW,
             ),
@@ -293,13 +294,21 @@ internal val guideTutorials = listOf(
  * 应用指南页。
  *
  * 页面只解释产品模型和安全流程，不读取数据库、不扫描项目、不创建订阅，也不提供会绕过业务页的
- * 快捷操作。教程点击只打开当前组合树中的只读说明窗口；只有用户打开更新日志时会通过
- * [updateService] 只读检查公开 GitHub Release，不写项目或应用数据。
+ * 快捷操作。教程点击只打开当前组合树中的只读说明窗口；更新日志复用根组件启动时取得的公开
+ * GitHub Release 检查结果，不写项目或应用数据。
  *
- * @param updateService 应用级更新检测服务，用于更新日志弹窗读取最新正式 Release。
+ * @param updateService 应用级更新检测服务，用于读取本地版本并展示最新正式 Release。
+ * @param updateResult 当前进程共享的最近一次检查结果；可空表示后台检查尚未完成。
+ * @param isUpdateChecking 是否已有启动或手动检查正在执行。
+ * @param onUpdateCheckRequested 更新日志中用户请求重新检查时的根组件回调。
  */
 @Composable
-fun GuideScreen(updateService: ApplicationUpdateService) {
+fun GuideScreen(
+    updateService: ApplicationUpdateService,
+    updateResult: ApplicationUpdateCheckResult?,
+    isUpdateChecking: Boolean,
+    onUpdateCheckRequested: () -> Unit,
+) {
     var selectedTutorial by remember { mutableStateOf<GuideTutorial?>(null) }
     var allTutorialsVisible by remember { mutableStateOf(false) }
     var safetyDialogVisible by remember { mutableStateOf(false) }
@@ -341,6 +350,9 @@ fun GuideScreen(updateService: ApplicationUpdateService) {
     if (changelogDialogVisible) {
         ChangelogDialog(
             updateService = updateService,
+            updateResult = updateResult,
+            isUpdateChecking = isUpdateChecking,
+            onUpdateCheckRequested = onUpdateCheckRequested,
             onDismiss = { changelogDialogVisible = false },
         )
     }
@@ -1138,28 +1150,38 @@ private fun GuideResourceSection(
 }
 
 /**
- * V1.0.2 安装包的内置更新摘要。
+ * V1.0.3 安装包的内置更新摘要。
  *
  * 版本号由 Gradle 生成资源在弹窗标题区展示，列表只描述本次能力变化，避免下一次改版本时标题与
  * 构建资源不一致。内容必须与根目录 `UpdateNotes.md` 的用户可见语义保持一致，但压缩为弹窗可读长度。
  */
 internal val guideReleaseNotes = listOf(
-    "Skill 的项目、用户、文件夹、ZIP 与仓库导入统一优先使用合法 SKILL.md name，物理目录名仅作缺失时回退。",
-    "显式 Skill name 必须满足三端公共格式；非法旁路 Skill 会被局部隔离，不再阻断其它合法目标规划。",
-    "制品库在用户级扫描稍晚完成时可恢复同名 Skill 联动；快捷同步会带回已存在的用户级 Skill 目标。",
-    "同步中心“清空编排”现在同时清除项目和当前用户；临时订阅撤销失败时完整保留编排现场。",
-    "用户级 Skill 与 MCP 同步现在写入独立操作审计；MCP 日志不保存配置正文、密钥值或敏感 Hash。",
-    "数据库新增 V2/V3 连续迁移；全新安装使用 B3 完整基线，V1.0.1 数据目录会原地增量升级。",
+    "证据完整的 Skill 本地修改与双边冲突可逐项选择强制使用中央版本；默认仍保持阻断。",
+    "强制覆盖继续绑定订阅 ID、实时 Hash、可信基线和文件 Diff，执行前重新规划并先备份。",
+    "Skill 与 Rule 左右 Diff 改为水平联动滚动，Skill 文件列表宽度可拖动调整。",
+    "项目级与用户级 MCP 计划可查看单 Server canonical Diff；其它 Server 不进入窗口但仍受整文件 Hash 保护。",
+    "Skill、MCP 和 Rule 制品库的刷新按钮新增“项目-全部刷新”入口，默认刷新语义保持不变。",
+    "应用进入主界面后会在后台检查最新正式版；发现新版时在“设置”显示提示，失败不阻断业务。",
+    "本版不包含数据库结构变更；已有 V1–V3 迁移和 B3 完整基线保持冻结。",
 )
 
 /**
  * 更新日志弹窗同时展示随安装包发布的静态摘要和最新 GitHub 正式 Release 检测结果。
  *
- * @param updateService 只读检查 GitHub Release 的应用服务；弹窗首次组合时自动检查一次。
+ * @param updateService 只读检查 GitHub Release 的应用服务，用于展示当前安装包版本。
+ * @param updateResult 根组件共享的最近一次启动或手动检查结果。
+ * @param isUpdateChecking 是否已有检查正在执行，用于防止重复请求。
+ * @param onUpdateCheckRequested 用户主动重新检查时的根组件回调。
  * @param onDismiss 关闭弹窗的回调；不会修改版本状态或写入“已读”记录。
  */
 @Composable
-private fun ChangelogDialog(updateService: ApplicationUpdateService, onDismiss: () -> Unit) {
+private fun ChangelogDialog(
+    updateService: ApplicationUpdateService,
+    updateResult: ApplicationUpdateCheckResult?,
+    isUpdateChecking: Boolean,
+    onUpdateCheckRequested: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     val currentVersion = remember(updateService) { updateService.currentVersionOrNull()?.toString() }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1192,7 +1214,9 @@ private fun ChangelogDialog(updateService: ApplicationUpdateService, onDismiss: 
                 )
                 ApplicationUpdatePanel(
                     service = updateService,
-                    automaticCheck = true,
+                    result = updateResult,
+                    isChecking = isUpdateChecking,
+                    onCheckRequested = onUpdateCheckRequested,
                 )
             }
         },

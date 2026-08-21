@@ -82,4 +82,27 @@ class SideBySideDiffAlignmentTest {
             ),
         )
     }
+
+    /**
+     * 联动滚动的宽度测量必须同时包含左右正文与变化前缀；否则较长的一侧可能超过共同滚动范围，
+     * 或左右使用不同 maxValue 后无法保持相同列位置。
+     */
+    @Test
+    fun `collects both rendered sides for linked horizontal measurement`() {
+        val rows = listOf(
+            SideBySideDiffRow(
+                leftLineNumber = 1,
+                leftText = "central-long-line",
+                leftChanged = true,
+                rightLineNumber = 1,
+                rightText = "project-line",
+                rightChanged = true,
+            ),
+        )
+
+        assertEquals(
+            listOf("+ central-long-line", "− project-line"),
+            skillDiffHorizontalTexts(rows, SkillDiffApplyDirection.RIGHT_TO_LEFT),
+        )
+    }
 }

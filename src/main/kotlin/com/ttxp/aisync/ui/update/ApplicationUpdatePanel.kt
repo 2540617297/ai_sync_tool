@@ -26,11 +26,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,44 +38,31 @@ import androidx.compose.ui.unit.dp
 import com.ttxp.aisync.application.ApplicationUpdateService
 import com.ttxp.aisync.domain.ApplicationRelease
 import com.ttxp.aisync.domain.ApplicationUpdateCheckResult
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * 指南更新日志和设置页共享的更新检测面板。
  *
- * 面板只在用户点击或调用方显式要求 [automaticCheck] 时读取 GitHub 元数据；它不在应用启动根流程
- * 自动联网，也不下载、执行或静默安装 MSI。用户点击下载时交给操作系统默认浏览器处理，避免 UI
- * 直接写安装目录。网络调用固定切换到 IO 调度器，隐藏或重组不会重复自动检查。
+ * 面板展示根组件共享的启动/手动检查结果，自身不发起网络协程，也不下载、执行或静默安装 MSI。
+ * 用户点击下载时交给操作系统默认浏览器处理，避免 UI 直接写安装目录。检查按钮只上报意图，由
+ * 根组件负责去重并在 IO 调度器调用应用服务，因此指南与设置页始终观察同一份会话状态。
  *
  * @param service 应用级更新检测服务，指南与设置应共享同一个实例。
- * @param automaticCheck 首次进入该组合时是否自动检查一次；指南弹窗为 true，设置页为 false。
+ * @param result 当前进程最近一次检查结果；`null` 表示启动后台检查尚未返回。
+ * @param isChecking 是否已有启动或手动检查正在执行，用于禁用重复请求。
+ * @param onCheckRequested 用户请求重新检查时的回调；调用方必须在后台执行并隔离失败。
  * @param modifier 面板外层布局修饰符。
  */
 @Composable
 fun ApplicationUpdatePanel(
     service: ApplicationUpdateService,
-    automaticCheck: Boolean,
+    result: ApplicationUpdateCheckResult?,
+    isChecking: Boolean,
+    onCheckRequested: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var result by remember(service) { mutableStateOf<ApplicationUpdateCheckResult?>(null) }
-    var isChecking by remember(service) { mutableStateOf(false) }
     var openError by remember(service) { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
     val currentVersion = remember(service) { service.currentVersionOrNull() }
-
-    /** 单次检查在点击时立即进入忙状态，避免快速双击创建并发 GitHub 请求。 */
-    fun check() {
-        if (isChecking) return
-        isChecking = true
-        openError = null
-        scope.launch {
-            result = withContext(Dispatchers.IO) { service.checkForUpdates() }
-            isChecking = false
-        }
-    }
 
     /**
      * 只打开已经由基础设施层验证为 GitHub HTTPS 域名的 URL；桌面不支持浏览时给出就地错误。
@@ -85,10 +70,6 @@ fun ApplicationUpdatePanel(
     fun openUrl(url: String) {
         runCatching { uriHandler.openUri(url) }
             .onFailure { error -> openError = error.message?.take(240) ?: "系统无法打开浏览器。" }
-    }
-
-    LaunchedEffect(service, automaticCheck) {
-        if (automaticCheck && result == null && !isChecking) check()
     }
 
     Surface(
@@ -114,7 +95,13 @@ fun ApplicationUpdatePanel(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                OutlinedButton(onClick = ::check, enabled = !isChecking) {
+                OutlinedButton(
+                    onClick = {
+                        openError = null
+                        onCheckRequested()
+                    },
+                    enabled = !isChecking,
+                ) {
                     if (isChecking) {
                         CircularProgressIndicator(modifier = Modifier.width(16.dp), strokeWidth = 2.dp)
                     } else {

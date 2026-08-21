@@ -48,7 +48,7 @@ class SyncDecisionEngineTest {
         assertEquals(SyncState.OUTDATED, decision.state)
     }
 
-    /** 只有项目相对基线变化时不能覆盖，应标记 LOCAL_MODIFIED。 */
+    /** 只有项目相对基线变化时默认阻断并标记 LOCAL_MODIFIED，后续是否覆盖由逐项授权安全门决定。 */
     @Test
     fun `target-only change is local modified conflict`() {
         val old = hash("old")

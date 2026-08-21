@@ -13,7 +13,7 @@ import kotlin.test.assertTrue
 /** 验证正式 V1 基线与后续连续迁移能初始化、升级数据库，并保护已安装脚本的不可变性。 */
 class DatabaseMigrationTest {
     /**
-     * 场景：在完全空白目录首次打开 1.0.2 应用数据库。
+     * 场景：在完全空白目录首次打开 1.0.3 应用数据库。
      * 预期：直接使用 B3 完整基线；所有业务表和约束完整，V1～V3 历史仍连续且包含原迁移 SHA-256。
      */
     @Test
@@ -79,7 +79,7 @@ class DatabaseMigrationTest {
                 assertEquals(listOf("1", "2", "3"), migrationChecksums.map { it[0] })
                 assertTrue(migrationChecksums.all { row -> row[1].length == 64 })
                 assertEquals(listOf("1.0.0", "1.0.2", "1.0.2"), migrationChecksums.map { it[2] })
-                assertTrue(migrationChecksums.all { row -> row[3] == "1.0.2" && row[4] == "BASELINE" })
+                assertTrue(migrationChecksums.all { row -> row[3] == "1.0.3" && row[4] == "BASELINE" })
                 connection.createStatement().use { statement ->
                     statement.executeQuery("SELECT version, checksum FROM schema_baseline_history").use { result ->
                         assertTrue(result.next())
@@ -142,8 +142,10 @@ class DatabaseMigrationTest {
                                 // V1.0.1 的旧四列表没有实际安装版本，升级不能凭空猜测；首次发布版本
                                 // 可以由冻结迁移定义可靠回填。
                                 Triple(1, null, "MIGRATION"),
-                                Triple(2, "1.0.2", "MIGRATION"),
-                                Triple(3, "1.0.2", "MIGRATION"),
+                                // V2/V3 首次发布于 1.0.2，但本数据库是由当前 1.0.3
+                                // 应用实际执行迁移，两类版本事实不能混淆。
+                                Triple(2, "1.0.3", "MIGRATION"),
+                                Triple(3, "1.0.3", "MIGRATION"),
                             ),
                             rows,
                         )

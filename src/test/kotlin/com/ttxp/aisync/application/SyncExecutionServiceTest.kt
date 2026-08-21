@@ -299,6 +299,39 @@ class SyncExecutionServiceTest {
     }
 
     /**
+     * 场景：Skill 已成功同步 v1，随后只有项目正文被人工修改，中央仍保持 v1，状态为 LOCAL_MODIFIED。
+     * 预期：普通执行继续阻断；用户逐项确认强制使用中央版本后，执行器在重新规划和备份通过后恢复
+     * 中央 v1。备份必须保留本次项目修改，证明放宽授权没有绕过既有原子替换与回滚证据链。
+     */
+    @Test
+    fun `overwrites local modified skill only with explicit conflict approval`() {
+        withFixture { fixture ->
+            assertTrue(fixture.execution.execute(fixture.planning.buildPlan(fixture.targetProjectId)).success)
+            val localContent = skillContent("shared-review", "local-only-change-after-v1")
+            Files.writeString(fixture.targetSkillRoot.resolve("SKILL.md"), localContent)
+            val localHash = FileHasher().hash(fixture.targetSkillRoot)
+            val localModifiedPlan = fixture.planning.buildPlan(fixture.targetProjectId)
+            assertEquals(com.ttxp.aisync.domain.SyncState.LOCAL_MODIFIED, localModifiedPlan.operations.single().state)
+
+            val blocked = fixture.execution.execute(localModifiedPlan)
+            assertFalse(blocked.success)
+            assertEquals(localHash, FileHasher().hash(fixture.targetSkillRoot))
+
+            val approved = fixture.execution.execute(
+                plan = localModifiedPlan,
+                approval = SyncExecutionApproval(
+                    conflictOverwriteSubscriptionIds = setOf(fixture.subscriptionId),
+                ),
+            )
+
+            assertTrue(approved.success)
+            assertEquals(fixture.activeHash, FileHasher().hash(fixture.targetSkillRoot))
+            val backup = assertNotNull(approved.records.single().backupPath)
+            assertEquals(localHash, FileHasher().hash(backup), "强制恢复中央版本前必须完整备份项目侧修改")
+        }
+    }
+
+    /**
      * 场景：UPDATE 已安装新目录，但最终校验前模拟内容损坏。
      * 预期：作业倒序回滚到 v1，持久化备份 Hash 等于旧目标，且旧基线不会被新版本覆盖。
      */
