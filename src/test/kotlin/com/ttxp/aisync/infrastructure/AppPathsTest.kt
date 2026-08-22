@@ -76,6 +76,24 @@ class AppPathsTest {
     }
 
     /**
+     * 场景：应用数据根位于用户自定义磁盘。
+     * 预期：用户级和项目级 Rule 安全状态均位于统一 state 根，且两个协议目录互不混用。
+     */
+    @Test
+    fun `rule state directories follow application data root`() {
+        val dataRoot = Path.of("E:\\AI Sync Data")
+
+        assertEquals(
+            dataRoot.resolve("state").resolve("user-rules").toAbsolutePath().normalize(),
+            AppPaths.resolveUserRuleStateDirectory(dataRoot),
+        )
+        assertEquals(
+            dataRoot.resolve("state").resolve("project-rules").toAbsolutePath().normalize(),
+            AppPaths.resolveProjectRuleStateDirectory(dataRoot),
+        )
+    }
+
+    /**
      * 场景：用户把应用数据根自定义到了 Windows 系统临时目录下。
      * 预期：仅 MCP 预览运行区回退到用户默认数据根，避免隔离 `CODEX_HOME` 被 Codex CLI 拒绝；
      * 数据库、Revision 等其它路径仍不受此纯计算规则影响。

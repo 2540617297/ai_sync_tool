@@ -62,25 +62,22 @@ class GuideScreenTest {
     }
 
     /**
-     * 场景：用户在 V1.0.3 安装包中打开“指南 → 更新日志”。
-     * 预期：摘要覆盖 Skill 受控强制覆盖、Diff 交互、项目全部刷新、启动更新检查和无数据库
-     * 变更语义；不能继续展示 V1.0.2 的 Skill 命名与用户级审计摘要。
+     * 场景：用户在 V1.0.4 安装包中打开“指南 → 更新日志”。
+     * 预期：摘要覆盖用户级 Rule 三端协议、项目 Rule 安全移除、状态目录、计划统计与忽略更新；
+     * 数据库说明必须明确追加 V4/B4 且冻结既有 B3。
      */
     @Test
-    fun `v1 0 3 release notes describe the current package changes`() {
+    fun `v1 0 4 release notes describe the current package changes`() {
         val notes = guideReleaseNotes.joinToString("\n")
 
-        assertTrue(notes.contains("本地修改"))
-        assertTrue(notes.contains("实时 Hash"))
-        assertTrue(notes.contains("先备份"))
-        assertTrue(notes.contains("水平联动滚动"))
-        assertTrue(notes.contains("MCP 计划"))
-        assertTrue(notes.contains("单 Server canonical Diff"))
-        assertTrue(notes.contains("整文件 Hash"))
-        assertTrue(notes.contains("项目-全部刷新"))
-        assertTrue(notes.contains("后台检查"))
-        assertTrue(notes.contains("失败不阻断"))
-        assertTrue(notes.contains("不包含数据库结构变更"))
+        assertTrue(notes.contains("用户级协议"))
+        assertTrue(notes.contains("Customize User Rules"))
+        assertTrue(notes.contains("AGENTS.md"))
+        assertTrue(notes.contains("真实执行资格"))
+        assertTrue(notes.contains("应用数据目录"))
+        assertTrue(notes.contains("忽略当前远端版本"))
+        assertTrue(notes.contains("V4"))
+        assertTrue(notes.contains("B4"))
         assertTrue(notes.contains("B3"))
         assertTrue(!notes.contains("SKILL.md name"))
     }

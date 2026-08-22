@@ -31,8 +31,8 @@ class SqliteProjectRepositoryTest {
 
             val database = SqliteDatabase(temp.resolve("data/sync.db"))
             val repository = SqliteProjectRepository(database)
-            // V1 保持冻结；空库通过 B3 直接获得与 V1→V3 增量链等价的结构和连续历史摘要。
-            assertEquals(3, database.schemaVersion())
+            // V1～V3 与 B3 保持冻结；1.0.4 空库直接通过 B4 安装包含用户级 Rule 审计的最终结构。
+            assertEquals(4, database.schemaVersion())
 
             val registered = repository.upsertProject(
                 WorkspaceProjectCandidate(

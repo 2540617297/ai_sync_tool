@@ -3,10 +3,12 @@ package com.ttxp.aisync.infrastructure
 import com.ttxp.aisync.domain.AppColorPreset
 import com.ttxp.aisync.domain.AppPage
 import com.ttxp.aisync.domain.ApplicationSettings
+import com.ttxp.aisync.domain.ApplicationVersion
 import com.ttxp.aisync.domain.ArtifactType
 import com.ttxp.aisync.domain.CodexSkillDirectory
 import com.ttxp.aisync.domain.CodexRuleDirectoryPolicy
 import com.ttxp.aisync.domain.CursorSkillDirectory
+import com.ttxp.aisync.domain.CursorUserRulePluginNamePolicy
 import com.ttxp.aisync.domain.NetworkProxyPolicy
 import com.ttxp.aisync.domain.TextScalePolicy
 import com.ttxp.aisync.domain.SyncCenterTab
@@ -57,12 +59,18 @@ class ApplicationSettingsStore(
             codexRuleDirectory = CodexRuleDirectoryPolicy.normalizeOrDefault(
                 properties.getProperty(KEY_CODEX_RULE_DIRECTORY),
             ),
+            cursorUserRulePluginName = CursorUserRulePluginNamePolicy.normalizeOrDefault(
+                properties.getProperty(KEY_CURSOR_USER_RULE_PLUGIN_NAME),
+            ),
             // 旧设置缺少或被人工破坏时保持 null，绝不把未校验地址交给网络层。
             proxyUrl = runCatching { NetworkProxyPolicy.normalize(properties.getProperty(KEY_PROXY_URL)) }.getOrNull(),
             textScalePercent = properties.readTextScalePercent(),
             colorPreset = properties.getProperty(KEY_COLOR_PRESET)
                 ?.let { value -> AppColorPreset.entries.firstOrNull { it.name == value } }
                 ?: AppColorPreset.PURPLE,
+            // 忽略版本损坏时宁可恢复提示，也不能用无法比较的文本永久压制后续新版通知。
+            ignoredApplicationUpdateVersion = properties.getProperty(KEY_IGNORED_APPLICATION_UPDATE_VERSION)
+                ?.let { value -> runCatching { ApplicationVersion.parse(value) }.getOrNull() },
             lastOpenedPage = properties.getProperty(KEY_LAST_OPENED_PAGE_ROUTE)
                 ?.let(AppPage::fromRoute)
                 ?: AppPage.GUIDE,
@@ -93,6 +101,10 @@ class ApplicationSettingsStore(
             setProperty(KEY_CODEX_SKILL_DIRECTORY, settings.codexSkillDirectory.name)
             setProperty(KEY_CURSOR_SKILL_DIRECTORY, settings.cursorSkillDirectory.name)
             setProperty(KEY_CODEX_RULE_DIRECTORY, CodexRuleDirectoryPolicy.normalize(settings.codexRuleDirectory))
+            setProperty(
+                KEY_CURSOR_USER_RULE_PLUGIN_NAME,
+                CursorUserRulePluginNamePolicy.normalize(settings.cursorUserRulePluginName),
+            )
             settings.proxyUrl?.let { setProperty(KEY_PROXY_URL, it) }
             setProperty(KEY_TEXT_SCALE_PERCENT, settings.textScalePercent.toString())
             /*
@@ -101,6 +113,9 @@ class ApplicationSettingsStore(
              */
             setProperty(KEY_TEXT_SCALE_BASELINE_VERSION, CURRENT_TEXT_SCALE_BASELINE_VERSION)
             setProperty(KEY_COLOR_PRESET, settings.colorPreset.name)
+            settings.ignoredApplicationUpdateVersion?.let { ignoredVersion ->
+                setProperty(KEY_IGNORED_APPLICATION_UPDATE_VERSION, ignoredVersion.toString())
+            }
             // 页面标题允许调整，持久化稳定 route 才不会因中文文案变化导致启动恢复失效。
             setProperty(KEY_LAST_OPENED_PAGE_ROUTE, settings.lastOpenedPage.route)
             // 只保存两个页面的顶层子页签；筛选、选择和同步草稿仍禁止进入启动配置。
@@ -173,6 +188,8 @@ class ApplicationSettingsStore(
         private const val KEY_CURSOR_SKILL_DIRECTORY = "cursorSkillDirectory"
         /** Codex 新建 Guidance 使用的项目相对目录；非法旧值读取时回退标准目录。 */
         private const val KEY_CODEX_RULE_DIRECTORY = "codexRuleDirectory"
+        /** Cursor 用户级 Rule 固定父目录下的插件名；非法旧值读取时回退应用默认名称。 */
+        private const val KEY_CURSOR_USER_RULE_PLUGIN_NAME = "cursorUserRulePluginName"
         /** 不含认证信息的应用内 HTTP 代理；空值不写键，以保留自动发现语义。 */
         private const val KEY_PROXY_URL = "proxyUrl"
         private const val KEY_TEXT_SCALE_PERCENT = "textScalePercent"
@@ -182,6 +199,8 @@ class ApplicationSettingsStore(
         /** v1 设置页保存的枚举键，仅用于读取迁移；新文件禁止继续写入。 */
         private const val LEGACY_KEY_TEXT_SCALE = "textScale"
         private const val KEY_COLOR_PRESET = "colorPreset"
+        /** 用户明确忽略的远端正式版本；只保存公开语义版本号，不保存 Release 正文或下载地址。 */
+        private const val KEY_IGNORED_APPLICATION_UPDATE_VERSION = "ignoredApplicationUpdateVersion"
         /** 用户正常退出时最后打开的一级页面；配置缺失或未知路由均安全回退指南。 */
         private const val KEY_LAST_OPENED_PAGE_ROUTE = "lastOpenedPageRoute"
         /** 制品库最后打开的 SKILL/MCP/RULE 类型；未知枚举回退 SKILL。 */

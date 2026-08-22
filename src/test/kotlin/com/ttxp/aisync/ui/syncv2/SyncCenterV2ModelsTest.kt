@@ -3,17 +3,22 @@ package com.ttxp.aisync.ui.syncv2
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import com.ttxp.aisync.application.CentralUserSyncPlan
+import com.ttxp.aisync.domain.ArtifactNamespace
 import com.ttxp.aisync.domain.ArtifactSubscription
 import com.ttxp.aisync.domain.ArtifactType
+import com.ttxp.aisync.domain.CentralArtifact
 import com.ttxp.aisync.domain.FileDiff
 import com.ttxp.aisync.domain.FileChangeType
 import com.ttxp.aisync.domain.McpSyncPlan
 import com.ttxp.aisync.domain.McpSyncPlanOperation
+import com.ttxp.aisync.domain.McpCentralArtifactSummary
+import com.ttxp.aisync.domain.McpTransport
 import com.ttxp.aisync.domain.ProjectBuildSystem
 import com.ttxp.aisync.domain.RegisteredProject
 import com.ttxp.aisync.domain.RuleCompatibilityAssessment
 import com.ttxp.aisync.domain.RuleSyncPlan
 import com.ttxp.aisync.domain.RuleSyncPlanOperation
+import com.ttxp.aisync.domain.RuleTargetManagementMode
 import com.ttxp.aisync.domain.SubscriptionView
 import com.ttxp.aisync.domain.SyncOperationType
 import com.ttxp.aisync.domain.SyncPlan
@@ -33,7 +38,7 @@ import kotlin.test.assertTrue
  * 验证新版同步中心的纯展示聚合和执行范围过滤。
  *
  * 测试不启动 Compose，也不访问 SQLite/文件系统；目标是锁定“工具级订阅合并成项目制品行”以及
- * “UNMANAGED 默认接管仍不能放行真正冲突”的安全语义。
+ * “覆盖必须逐卡授权且真正冲突始终阻断”的安全语义。
  */
 class SyncCenterV2ModelsTest {
     /**
@@ -668,11 +673,9 @@ class SyncCenterV2ModelsTest {
         assertEquals(setOf(requestedArtifact.id), draft.assignments.map { assignment -> assignment.artifact.id }.toSet())
     }
 
-    /**
-     * UNMANAGED 随整份计划确认默认接管，真正的双边 CONFLICT 仍必须被过滤且不能借用该默认授权。
-     */
+    /** 未受管和硬冲突都不得随整份计划默认执行；前者等待逐卡授权，后者永久阻断。 */
     @Test
-    fun defaultUnmanagedTakeoverDoesNotReleaseHardConflict() {
+    fun unmanagedRequiresPerItemApprovalAndDoesNotReleaseHardConflict() {
         val plan = SyncPlan(
             id = "plan-1",
             projectId = "project-1",
@@ -694,9 +697,11 @@ class SyncCenterV2ModelsTest {
 
         val prepared = prepareMixedExecution(bundle, emptyMap())
 
-        assertEquals(setOf("safe", "unmanaged"), prepared.skillPlans.single().operations.map { it.subscriptionId }.toSet())
+        assertEquals(setOf("safe"), prepared.skillPlans.single().operations.map { it.subscriptionId }.toSet())
         assertFalse("hard" in prepared.unmanagedSkillSubscriptionIds)
-        assertTrue("unmanaged" in prepared.unmanagedSkillSubscriptionIds)
+        assertFalse("unmanaged" in prepared.unmanagedSkillSubscriptionIds)
+        assertEquals(1, prepared.unapprovedOverwriteCount)
+        assertEquals(1, prepared.blockedItemCount)
         assertTrue(prepared.confirmDeletes, "整份计划的最终确认应默认接受已展示的 Skill 删除 Diff")
     }
 
@@ -743,7 +748,16 @@ class SyncCenterV2ModelsTest {
         val prepared = prepareMixedExecution(
             bundle = bundle,
             mcpSummariesByArtifactId = emptyMap(),
-            conflictOverwriteSkillSubscriptionIds = setOf("provable", "local-modified", "unreadable"),
+            selectedItemKeys = setOf(
+                projectItemKey(ArtifactType.SKILL, "provable"),
+                projectItemKey(ArtifactType.SKILL, "local-modified"),
+                projectItemKey(ArtifactType.SKILL, "unreadable"),
+            ),
+            approvedOverwriteItemKeys = setOf(
+                projectItemKey(ArtifactType.SKILL, "provable"),
+                projectItemKey(ArtifactType.SKILL, "local-modified"),
+                projectItemKey(ArtifactType.SKILL, "unreadable"),
+            ),
         )
 
         assertEquals(
@@ -778,9 +792,198 @@ class SyncCenterV2ModelsTest {
             state = SyncState.LOCAL_MODIFIED,
         )
 
-        assertFalse(shouldShowConflictOverwriteControl(missing))
-        assertTrue(shouldShowConflictOverwriteControl(provableConflict))
-        assertTrue(shouldShowConflictOverwriteControl(provableLocalModified))
+        assertEquals(MixedPlanExecutionMode.DIRECT, mixedPlanExecutionCapability(missing).mode)
+        assertEquals(
+            MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL,
+            mixedPlanExecutionCapability(provableConflict).mode,
+        )
+        assertEquals(
+            MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL,
+            mixedPlanExecutionCapability(provableLocalModified).mode,
+        )
+    }
+
+    /**
+     * 三类项目协议必须使用同一执行资格语义：未受管可逐卡覆盖，MCP/Rule 受管冲突保持阻断，
+     * 已同步项只展示而不执行。该测试直接锁定纯分类函数，避免颜色和准备阶段各写一套判断。
+     */
+    @Test
+    fun classifiesSkillMcpAndRuleExecutionModesConsistently() {
+        val inSyncSkill = skillOperation("skill-synced", SyncOperationType.NO_CHANGE, SyncState.IN_SYNC)
+        val unmanagedMcp = mcpOperation("mcp-unmanaged", ToolType.CODEX).copy(
+            operationType = SyncOperationType.CONFLICT,
+            state = SyncState.UNMANAGED,
+        )
+        val modifiedMcp = unmanagedMcp.copy(subscriptionId = "mcp-modified", state = SyncState.LOCAL_MODIFIED)
+        val unmanagedRule = ruleOperation("rule-unmanaged", ToolType.CURSOR).copy(
+            operationType = SyncOperationType.CONFLICT,
+            state = SyncState.UNMANAGED,
+        )
+        val modifiedRule = unmanagedRule.copy(subscriptionId = "rule-modified", state = SyncState.CONFLICT)
+
+        assertEquals(MixedPlanExecutionMode.NO_ACTION, mixedPlanExecutionCapability(inSyncSkill).mode)
+        assertEquals(
+            MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL,
+            mixedPlanExecutionCapability(unmanagedMcp, null).mode,
+        )
+        assertEquals(MixedPlanExecutionMode.BLOCKED, mixedPlanExecutionCapability(modifiedMcp, null).mode)
+        assertEquals(
+            MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL,
+            mixedPlanExecutionCapability(unmanagedRule).mode,
+        )
+        assertEquals(MixedPlanExecutionMode.BLOCKED, mixedPlanExecutionCapability(modifiedRule).mode)
+    }
+
+    /**
+     * Codex Guidance 正文没有变化，但 AGENTS.md 辅助入口 Hash 不同。
+     * 预期：整项仍是黄色可执行修复，默认进入执行计划，不能被正文 NO_CHANGE 归为无需执行。
+     */
+    @Test
+    fun treatsCodexAgentsOnlyChangeAsExecutableRuleRepair() {
+        val operation = ruleOperation("codex-agents-repair", ToolType.CODEX).copy(
+            operationType = SyncOperationType.NO_CHANGE,
+            state = SyncState.IN_SYNC,
+            targetHash = "b".repeat(64),
+            baselineCentralHash = "a".repeat(64),
+            baselineTargetHash = "b".repeat(64),
+            managementMode = RuleTargetManagementMode.REFERENCED_GUIDANCE,
+            containerHash = "c".repeat(64),
+            desiredContainerHash = "d".repeat(64),
+            manifestHash = "e".repeat(64),
+            desiredManifestHash = "e".repeat(64),
+        )
+        val plan = RuleSyncPlan("project", "WMS", listOf(operation), emptyList())
+        val bundle = MixedSyncPlanBundle("单项目", emptyList(), emptyList(), listOf(plan))
+
+        val capability = mixedPlanExecutionCapability(operation)
+        val defaults = defaultSelectedMixedPlanItemKeys(bundle)
+        val prepared = prepareMixedExecution(bundle, emptyMap())
+
+        assertTrue(operation.requiresReferencedBundleRepair())
+        assertEquals(MixedPlanExecutionMode.DIRECT, capability.mode)
+        assertEquals(setOf(projectItemKey(ArtifactType.RULE, operation.subscriptionId)), defaults)
+        assertEquals(listOf(operation), prepared.rulePlans.single().operations)
+        assertEquals(1, prepared.executionItemCount)
+        assertEquals(0, prepared.noActionItemCount)
+    }
+
+    /**
+     * Codex AGENTS 疑似入口被人工改写且 ref 缺失时，只能逐卡授权在文件末尾追加。
+     * 默认选择和执行准备不得把它当成普通黄色修复；授权后必须携带独立 Rule 追加授权 ID。
+     */
+    @Test
+    fun requiresPerCardApprovalForCodexAgentsAppendAfterManualContent() {
+        val operation = ruleOperation("codex-agents-append", ToolType.CODEX).copy(
+            operationType = SyncOperationType.NO_CHANGE,
+            state = SyncState.IN_SYNC,
+            managementMode = RuleTargetManagementMode.REFERENCED_GUIDANCE,
+            containerHash = "c".repeat(64),
+            desiredContainerHash = "d".repeat(64),
+            manifestHash = "e".repeat(64),
+            desiredManifestHash = "e".repeat(64),
+            auxiliaryAppendApprovalRequired = true,
+        )
+        val bundle = MixedSyncPlanBundle(
+            "单项目",
+            emptyList(),
+            emptyList(),
+            listOf(RuleSyncPlan("project", "WMS", listOf(operation), emptyList())),
+        )
+        val key = projectItemKey(ArtifactType.RULE, operation.subscriptionId)
+
+        val capability = mixedPlanExecutionCapability(operation)
+        val defaults = defaultSelectedMixedPlanItemKeys(bundle)
+        val unapproved = prepareMixedExecution(bundle, emptyMap(), selectedItemKeys = setOf(key))
+        val approved = prepareMixedExecution(
+            bundle,
+            emptyMap(),
+            selectedItemKeys = setOf(key),
+            approvedOverwriteItemKeys = setOf(key),
+        )
+
+        assertEquals(MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL, capability.mode)
+        assertTrue(capability.approvalLabel.orEmpty().contains("文件末尾追加"))
+        assertTrue(defaults.isEmpty())
+        assertTrue(unapproved.rulePlans.isEmpty())
+        assertEquals(1, unapproved.unapprovedOverwriteCount)
+        assertEquals(setOf(operation.subscriptionId), approved.agentsAppendRuleSubscriptionIds)
+        assertEquals(listOf(operation), approved.rulePlans.single().operations)
+    }
+
+    /** 缺少 SecretRef 的 MCP 即使原始状态可创建，也必须显示为不可执行并从默认选择中排除。 */
+    @Test
+    fun blocksMcpWithMissingSecretFromDefaultSelection() {
+        val operation = mcpOperation("mcp-secret", ToolType.CODEX)
+        val summary = McpCentralArtifactSummary(
+            artifact = CentralArtifact(
+                id = operation.artifactId,
+                namespace = ArtifactNamespace.LOCAL,
+                type = ArtifactType.MCP,
+                name = operation.artifactName,
+                normalizedName = operation.artifactName,
+                storageKey = operation.artifactName,
+                activeVersionId = operation.activeVersionId,
+                activeCatalogRevision = 1,
+                activeContentHash = operation.centralHash,
+                createdAt = Instant.EPOCH,
+                updatedAt = Instant.EPOCH,
+            ),
+            transport = McpTransport.STDIO,
+            secretRefKeys = listOf("API_TOKEN"),
+            missingSecretRefKeys = listOf("API_TOKEN"),
+            warnings = emptyList(),
+        )
+        val bundle = MixedSyncPlanBundle(
+            scopeLabel = "MCP Secret",
+            skillPlans = emptyList(),
+            mcpPlans = listOf(McpSyncPlan("project", "WMS", listOf(operation), emptyList())),
+            rulePlans = emptyList(),
+        )
+
+        val summaries = mapOf(operation.artifactId to summary)
+        val capability = mixedPlanExecutionCapability(operation, summary)
+        val defaults = defaultSelectedMixedPlanItemKeys(bundle, summaries)
+        val prepared = prepareMixedExecution(bundle, summaries, selectedItemKeys = allMixedPlanItemKeys(bundle))
+
+        assertEquals(MixedPlanExecutionMode.BLOCKED, capability.mode)
+        assertTrue(defaults.isEmpty())
+        assertTrue(prepared.mcpPlans.isEmpty())
+        assertEquals(1, prepared.blockedItemCount)
+    }
+
+    /** 执行结果必须把显示、执行、写入和未执行原因拆开，零写入不得伪装成同步更新成功。 */
+    @Test
+    fun reportsNonExecutedItemsAndZeroWritesExplicitly() {
+        val plan = SyncPlan(
+            id = "summary-plan",
+            projectId = "project",
+            projectName = "WMS",
+            createdAt = Instant.EPOCH,
+            operations = listOf(
+                skillOperation("safe", SyncOperationType.CREATE, SyncState.MISSING),
+                skillOperation("unmanaged", SyncOperationType.CONFLICT, SyncState.UNMANAGED),
+                skillOperation("blocked", SyncOperationType.CONFLICT, SyncState.CONFLICT),
+                skillOperation("synced", SyncOperationType.NO_CHANGE, SyncState.IN_SYNC),
+            ),
+            warnings = emptyList(),
+        )
+        val bundle = MixedSyncPlanBundle("单项目", listOf(plan), emptyList(), emptyList())
+        val prepared = prepareMixedExecution(bundle, emptyMap())
+
+        val message = mixedExecutionCompletionMessage(
+            prepared = prepared,
+            successfulItemCount = 1,
+            failureCount = 0,
+            writtenItemCount = 0,
+            scanSummary = "没有项目文件发生净变化，无需刷新扫描缓存。",
+            modifiedUserTargetCount = 0,
+        )
+
+        assertTrue(message.contains("计划显示 4 项，实际执行 1 项"))
+        assertTrue(message.contains("本次没有同步项产生文件写入"))
+        assertTrue(message.contains("未授权高风险操作 1 项"))
+        assertTrue(message.contains("不可执行 1 项"))
+        assertTrue(message.contains("无需执行 1 项"))
     }
 
     /**
@@ -853,11 +1056,9 @@ class SyncCenterV2ModelsTest {
         assertTrue(allTargets.includeCurrentUser)
     }
 
-    /**
-     * 用户级未受管目标随整份计划确认默认进入执行集合；不支持的用户 Rule 永远不会被放行。
-     */
+    /** 用户级未受管目标必须逐卡授权；不支持的用户 Rule 即使被传入选择集合也不会被放行。 */
     @Test
-    fun includesUnmanagedUserPlanByDefaultButStillFiltersUnsupportedProtocol() {
+    fun requiresApprovalForUnmanagedUserPlanAndStillFiltersUnsupportedProtocol() {
         val unmanagedSkill = CentralUserSyncPlan(
             artifactId = "skill-user",
             artifactName = "review",
@@ -893,8 +1094,23 @@ class SyncCenterV2ModelsTest {
             userPlans = listOf(unmanagedSkill, unsupportedRule),
         )
 
-        val prepared = prepareMixedExecution(bundle, emptyMap())
+        val unmanagedKey = MixedPlanItemKey(
+            scope = MixedPlanItemScope.USER,
+            artifactType = ArtifactType.SKILL,
+            stableId = unmanagedSkill.artifactId,
+            targetTool = unmanagedSkill.targetTool,
+        )
+        val defaultPrepared = prepareMixedExecution(bundle, emptyMap())
+        val prepared = prepareMixedExecution(
+            bundle = bundle,
+            mcpSummariesByArtifactId = emptyMap(),
+            selectedItemKeys = allMixedPlanItemKeys(bundle),
+            approvedOverwriteItemKeys = setOf(unmanagedKey),
+        )
 
+        assertTrue(defaultPrepared.userPlans.isEmpty())
+        assertEquals(1, defaultPrepared.unapprovedOverwriteCount)
+        assertEquals(1, defaultPrepared.blockedItemCount)
         assertEquals(listOf(unmanagedSkill), prepared.userPlans)
         assertTrue(prepared.allowUserUnmanagedOverwrite)
     }
@@ -1153,6 +1369,18 @@ class SyncCenterV2ModelsTest {
         baselineHash = null,
         fileDiffs = emptyList<FileDiff>(),
         warnings = emptyList(),
+    )
+
+    /** 构造项目级计划稳定键，避免测试通过订阅 ID 绕开协议与作用域隔离。 */
+    private fun projectItemKey(
+        artifactType: ArtifactType,
+        subscriptionId: String,
+        tool: ToolType = ToolType.CODEX,
+    ): MixedPlanItemKey = MixedPlanItemKey(
+        scope = MixedPlanItemScope.PROJECT,
+        artifactType = artifactType,
+        stableId = subscriptionId,
+        targetTool = tool,
     )
 
     /** 创建只包含隔离拆分所需字段的 MCP 操作，不包含 Header、Token 或其它敏感值。 */

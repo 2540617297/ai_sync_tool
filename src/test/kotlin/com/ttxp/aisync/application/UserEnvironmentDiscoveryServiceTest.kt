@@ -123,6 +123,39 @@ class UserEnvironmentDiscoveryServiceTest {
     }
 
     /**
+     * 场景：默认名称和用户自定义名称的 Cursor 本地插件同时存在。
+     * 预期：发现服务只扫描当前启动设置选择的插件，不枚举或误认旧插件及第三方插件内容。
+     */
+    @Test
+    fun `cursor user rule discovery follows configured plugin name only`() {
+        val userHome = createTempDirectory("user-environment-custom-cursor-plugin")
+        try {
+            val configuredRule = userHome.resolve(".cursor/plugins/local/team-user-rules/rules")
+                .createDirectories()
+                .resolve("configured.mdc")
+            configuredRule.writeText("---\nalwaysApply: true\n---\nConfigured")
+            userHome.resolve(".cursor/plugins/local/ai-sync-tool-user-rules/rules")
+                .createDirectories()
+                .resolve("legacy.mdc")
+                .writeText("---\nalwaysApply: true\n---\nLegacy")
+
+            val result = UserEnvironmentDiscoveryService(
+                userHome = userHome,
+                cursorUserRulePluginName = "team-user-rules",
+            ).scan()
+            val cursorPluginRules = result.artifacts.filter { artifact ->
+                artifact.type == ArtifactType.RULE && artifact.tools == setOf(ToolType.CURSOR)
+            }
+
+            assertEquals(listOf(configuredRule), cursorPluginRules.map { artifact -> artifact.path })
+            assertTrue(result.locations.any { location -> location.path == configuredRule.parent })
+            assertFalse(result.locations.any { location -> location.path?.toString()?.contains("ai-sync-tool-user-rules") == true })
+        } finally {
+            userHome.toFile().deleteRecursively()
+        }
+    }
+
+    /**
      * 场景：三个工具的用户配置都声明同名 MCP Server，并在配置中包含不可展示的令牌值。
      * 预期：扫描层保留三条物理来源，展示层合并为一个逻辑 MCP；详情仍可识别三个工具和路径，
      * 且扫描模型与聚合模型都不携带令牌正文。

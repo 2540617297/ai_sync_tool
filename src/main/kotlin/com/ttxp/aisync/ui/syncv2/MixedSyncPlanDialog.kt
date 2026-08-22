@@ -41,6 +41,7 @@ import com.ttxp.aisync.domain.McpSyncPlan
 import com.ttxp.aisync.domain.McpSyncPlanOperation
 import com.ttxp.aisync.domain.RuleSyncPlan
 import com.ttxp.aisync.domain.RuleSyncPlanOperation
+import com.ttxp.aisync.domain.RuleTargetManagementMode
 import com.ttxp.aisync.domain.SyncOperationType
 import com.ttxp.aisync.domain.SyncPlan
 import com.ttxp.aisync.domain.SyncPlanOperation
@@ -48,6 +49,9 @@ import com.ttxp.aisync.domain.SyncState
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.domain.isEligibleConflictOverwrite
 import com.ttxp.aisync.ui.sync.RuleSyncDiffWindow
+import com.ttxp.aisync.ui.sync.UserRuleSyncDiffTarget
+import com.ttxp.aisync.ui.sync.UserRuleSyncDiffWindow
+import com.ttxp.aisync.ui.sync.UserRuleSyncDiffWindowState
 import com.ttxp.aisync.ui.sync.McpSyncDiffTarget
 import com.ttxp.aisync.ui.sync.McpSyncDiffWindow
 import com.ttxp.aisync.ui.sync.McpSyncDiffWindowState
@@ -77,9 +81,11 @@ internal data class PreparedMixedExecution(
     val conflictOverwriteSkillSubscriptionIds: Set<String>,
     val unmanagedMcpSubscriptionIds: Set<String>,
     val unmanagedRuleSubscriptionIds: Set<String>,
+    /** 已逐卡确认“保留 AGENTS 人工现场并在文件末尾追加中央入口”的 Rule 订阅。 */
+    val agentsAppendRuleSubscriptionIds: Set<String>,
     /**
-     * 用户级计划没有订阅 ID，保留原计划交回专用服务执行。列表已经排除协议不支持项；UNMANAGED
-     * 目标随本次计划确认默认接管，但执行服务仍会按中央 ID、工具和目标 Hash 完整重规划。
+     * 用户级计划没有订阅 ID，保留原计划交回专用服务执行。列表已经排除协议不支持项；只有逐卡
+     * 授权的 UNMANAGED 目标才会进入列表，执行服务仍按中央 ID、工具和目标 Hash 完整重规划。
      */
     val userPlans: List<CentralUserSyncPlan>,
     val allowUserUnmanagedOverwrite: Boolean,
@@ -92,10 +98,59 @@ internal data class PreparedMixedExecution(
      * 会交给 MCP 执行器在基线提交前回滚。
      */
     val validateMcpWithCli: Boolean,
+    /** 确认窗最初展示的全部计划项数量，包括无需执行和不可执行项。 */
+    val displayedItemCount: Int,
+    /** 尚未逐卡确认覆盖，因此本次明确不会执行的高风险项数量。 */
+    val unapprovedOverwriteCount: Int,
+    /** 因协议、安全证据或兼容性限制而不可执行的项目数量。 */
+    val blockedItemCount: Int,
+    /** 已经同步、无需交给执行器重复校验的项目数量。 */
+    val noActionItemCount: Int,
+    /** 原本可以直接执行，但用户取消勾选或移除的项目数量。 */
+    val unselectedDirectItemCount: Int,
 ) {
     val isEmpty: Boolean
         get() = skillPlans.isEmpty() && mcpPlans.isEmpty() && rulePlans.isEmpty() && userPlans.isEmpty()
+
+    /** 真正会进入四类执行服务的项目数量；该值是确认按钮和结果摘要的唯一执行口径。 */
+    val executionItemCount: Int
+        get() = skillPlans.sumOf { plan -> plan.operations.size } +
+            mcpPlans.sumOf { plan -> plan.operations.size } +
+            rulePlans.sumOf { plan -> plan.operations.size } + userPlans.size
 }
+
+/**
+ * 一条混合计划在当前确认窗口中的真实执行方式。
+ *
+ * 该枚举刻意与 [SyncState] 分离：同一个冲突状态可能具备完整覆盖证据，也可能因为读取失败而永久
+ * 阻断。颜色、默认勾选和最终过滤必须共用本枚举，不能再仅凭状态猜测是否会执行。
+ */
+internal enum class MixedPlanExecutionMode {
+    /** 可以直接执行，默认纳入本次计划。 */
+    DIRECT,
+
+    /** 可以执行，但必须逐卡明确授权覆盖已有目标。 */
+    REQUIRES_OVERWRITE_APPROVAL,
+
+    /** 当前证据或协议不允许执行。 */
+    BLOCKED,
+
+    /** 中央与目标已经一致，不需要调用执行器。 */
+    NO_ACTION,
+}
+
+/**
+ * 统一计划项的执行资格及用户可读原因。
+ *
+ * @property mode 当前真实执行方式。
+ * @property reason 需要确认或阻断的原因；直接执行和无需执行也保留明确说明，避免 UI 自行拼接语义。
+ * @property approvalLabel 高风险项的逐卡授权文案；仅 [MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL] 使用。
+ */
+internal data class MixedPlanExecutionCapability(
+    val mode: MixedPlanExecutionMode,
+    val reason: String,
+    val approvalLabel: String? = null,
+)
 
 /**
  * 混合确认窗中一条可勾选执行项的稳定身份。
@@ -133,14 +188,157 @@ internal fun allMixedPlanItemKeys(bundle: MixedSyncPlanBundle): Set<MixedPlanIte
 /**
  * 生成二次确认窗口的默认勾选集合。
  *
- * 已存在对应用户级配置的项目操作默认不勾选，避免无意创建重复项目级配置；用户手动重新勾选即
- * 表示明确选择项目级强制增加。其余计划沿用原有默认执行语义，硬冲突仍由安全过滤器最终阻断。
+ * 只有真实执行方式为 DIRECT 的项目默认勾选；覆盖、阻断和无变化项一律不选。已存在对应用户级
+ * 配置的项目操作即使可直接执行也默认不勾选，避免无意创建重复项目级配置。
  */
-internal fun defaultSelectedMixedPlanItemKeys(bundle: MixedSyncPlanBundle): Set<MixedPlanItemKey> {
+internal fun defaultSelectedMixedPlanItemKeys(
+    bundle: MixedSyncPlanBundle,
+    mcpSummariesByArtifactId: Map<String, McpCentralArtifactSummary> = emptyMap(),
+): Set<MixedPlanItemKey> {
     val userLevelExistingIds = bundle.userLevelExistingSubscriptionIds
-    return allMixedPlanItemKeys(bundle).filterTo(linkedSetOf()) { key ->
-        key.scope == MixedPlanItemScope.USER || key.stableId !in userLevelExistingIds
+    return mixedPlanCapabilities(bundle, mcpSummariesByArtifactId)
+        .filterTo(linkedMapOf()) { (_, capability) -> capability.mode == MixedPlanExecutionMode.DIRECT }
+        .keys
+        .filterTo(linkedSetOf()) { key ->
+            key.scope == MixedPlanItemScope.USER || key.stableId !in userLevelExistingIds
+        }
+}
+
+/** Skill 只有证据完整的受管冲突以及未受管现场允许逐卡覆盖，其余冲突保持阻断。 */
+internal fun mixedPlanExecutionCapability(operation: SyncPlanOperation): MixedPlanExecutionCapability = when {
+    operation.operationType == SyncOperationType.NO_CHANGE || operation.state == SyncState.IN_SYNC ->
+        MixedPlanExecutionCapability(MixedPlanExecutionMode.NO_ACTION, "中央与目标已经一致，无需执行。")
+    operation.state == SyncState.UNMANAGED -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL,
+        "目标已有不同内容且没有可信同步基线，必须明确确认后才能覆盖。",
+        "确认使用中央版本覆盖未受管项目 Skill 并执行",
+    )
+    operation.isEligibleConflictOverwrite() -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL,
+        "项目 Skill 已被修改；完整基线和 Diff 允许在明确授权后恢复中央版本。",
+        "确认放弃项目修改，使用中央版本覆盖并执行",
+    )
+    operation.operationType == SyncOperationType.CONFLICT -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.BLOCKED,
+        operation.warnings.firstOrNull()?.takeIf(String::isNotBlank)
+            ?: "当前冲突缺少可信目标 Hash、同步基线或 Diff 证据，本次不可执行。",
+    )
+    else -> MixedPlanExecutionCapability(MixedPlanExecutionMode.DIRECT, "当前操作可以安全执行。")
+}
+
+/** MCP 继续禁止强制覆盖受管冲突；缺失 SecretRef 和中央摘要异常同样属于真实阻断。 */
+internal fun mixedPlanExecutionCapability(
+    operation: McpSyncPlanOperation,
+    summary: McpCentralArtifactSummary?,
+): MixedPlanExecutionCapability {
+    val metadataProblems = buildList {
+        if (!summary?.missingSecretRefKeys.isNullOrEmpty()) {
+            add("缺少环境变量：${summary.missingSecretRefKeys.joinToString()}")
+        }
+        addAll(summary?.warnings.orEmpty())
+    }.distinct()
+    if (metadataProblems.isNotEmpty()) {
+        return MixedPlanExecutionCapability(MixedPlanExecutionMode.BLOCKED, metadataProblems.joinToString("；"))
     }
+    return when {
+        operation.operationType == SyncOperationType.NO_CHANGE || operation.state == SyncState.IN_SYNC ->
+            MixedPlanExecutionCapability(MixedPlanExecutionMode.NO_ACTION, "中央 Server 与目标已经一致，无需执行。")
+        operation.state == SyncState.UNMANAGED -> MixedPlanExecutionCapability(
+            MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL,
+            "目标已有同名 Server 且没有可信同步基线，必须明确确认后才能覆盖。",
+            "确认使用中央 Server 覆盖未受管目标并执行",
+        )
+        operation.operationType == SyncOperationType.CONFLICT -> MixedPlanExecutionCapability(
+            MixedPlanExecutionMode.BLOCKED,
+            operation.warnings.firstOrNull()?.takeIf(String::isNotBlank)
+                ?: "MCP 本地修改或双边冲突不支持强制覆盖，本次不可执行。",
+        )
+        else -> MixedPlanExecutionCapability(MixedPlanExecutionMode.DIRECT, "当前操作可以安全执行。")
+    }
+}
+
+/** Rule 兼容性和协议能力优先于状态判断；当前版本不开放受管冲突强制覆盖。 */
+internal fun mixedPlanExecutionCapability(operation: RuleSyncPlanOperation): MixedPlanExecutionCapability = when {
+    !operation.executionSupported -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.BLOCKED,
+        operation.warnings.firstOrNull()?.takeIf(String::isNotBlank) ?: "当前 Rule 协议只支持预览，本次不可执行。",
+    )
+    !operation.compatibility.allowed -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.BLOCKED,
+        operation.compatibility.warnings.joinToString("；").ifBlank { "目标工具无法安全表达该 Rule，本次不可执行。" },
+    )
+    operation.auxiliaryAppendApprovalRequired -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL,
+        "AGENTS.md 中存在无法安全原位替换的人工片段；可以保留全部现有内容，并在文件末尾追加完整中央入口。",
+        "确认保留现有 AGENTS.md 内容，在文件末尾追加中央 Rule 入口并执行",
+    )
+    operation.requiresReferencedBundleRepair() -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.DIRECT,
+        "Rule 正文已经一致，但 Codex AGENTS.md 辅助入口或项目 manifest 需要更新。",
+    )
+    operation.operationType == SyncOperationType.NO_CHANGE || operation.state == SyncState.IN_SYNC ->
+        MixedPlanExecutionCapability(MixedPlanExecutionMode.NO_ACTION, "中央 Rule 与目标已经一致，无需执行。")
+    operation.state == SyncState.UNMANAGED -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL,
+        "目标已有不同内容且没有可信同步基线，必须明确确认后才能重建受管 Rule。",
+        "确认使用中央 Rule 覆盖未受管目标并执行",
+    )
+    operation.operationType == SyncOperationType.CONFLICT -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.BLOCKED,
+        operation.warnings.firstOrNull()?.takeIf(String::isNotBlank)
+            ?: "Rule 本地修改或双边冲突不支持强制覆盖，本次不可执行。",
+    )
+    else -> MixedPlanExecutionCapability(MixedPlanExecutionMode.DIRECT, "当前操作可以安全执行。")
+}
+
+/**
+ * 判断 Codex Guidance Bundle 是否仍有正文以外的待写入内容。
+ *
+ * Rule 的目标 Hash 只代表 Guidance 正文；`AGENTS.md` 辅助入口和 manifest 分别使用容器 Hash 与清单
+ * Hash。正文相同但任一辅助 Hash 不同仍必须进入执行器修复，不能被 NO_CHANGE 提前归为无需执行。
+ */
+internal fun RuleSyncPlanOperation.requiresReferencedBundleRepair(): Boolean =
+    managementMode == RuleTargetManagementMode.REFERENCED_GUIDANCE &&
+        (containerHash != desiredContainerHash || manifestHash != desiredManifestHash)
+
+/** 用户级目标没有订阅基线；未受管覆盖仍必须逐卡授权，协议不支持项始终阻断。 */
+internal fun mixedPlanExecutionCapability(plan: CentralUserSyncPlan): MixedPlanExecutionCapability = when {
+    !plan.executionSupported -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.BLOCKED,
+        plan.explanation.ifBlank { "当前用户级协议不支持安全写入，本次不可执行。" },
+    )
+    plan.operationType == SyncOperationType.NO_CHANGE || plan.state == SyncState.IN_SYNC ->
+        MixedPlanExecutionCapability(MixedPlanExecutionMode.NO_ACTION, "中央制品与用户级目标已经一致，无需执行。")
+    plan.state == SyncState.UNMANAGED -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL,
+        plan.explanation.ifBlank { "用户级目标已有不同内容，必须明确确认后才能覆盖。" },
+        "确认使用中央版本覆盖用户级目标并执行",
+    )
+    plan.operationType == SyncOperationType.CONFLICT -> MixedPlanExecutionCapability(
+        MixedPlanExecutionMode.BLOCKED,
+        plan.explanation.ifBlank { "当前用户级冲突不可安全覆盖，本次不可执行。" },
+    )
+    else -> MixedPlanExecutionCapability(MixedPlanExecutionMode.DIRECT, "当前操作可以安全执行。")
+}
+
+/** 汇总原始计划中每一项的稳定键和真实执行资格，供选择、展示和执行准备共同使用。 */
+internal fun mixedPlanCapabilities(
+    bundle: MixedSyncPlanBundle,
+    mcpSummariesByArtifactId: Map<String, McpCentralArtifactSummary>,
+): Map<MixedPlanItemKey, MixedPlanExecutionCapability> = buildMap {
+    bundle.skillPlans.flatMap(SyncPlan::operations).forEach { operation ->
+        put(operation.selectionKey(ArtifactType.SKILL), mixedPlanExecutionCapability(operation))
+    }
+    bundle.mcpPlans.flatMap(McpSyncPlan::operations).forEach { operation ->
+        put(
+            operation.selectionKey(ArtifactType.MCP),
+            mixedPlanExecutionCapability(operation, mcpSummariesByArtifactId[operation.artifactId]),
+        )
+    }
+    bundle.rulePlans.flatMap(RuleSyncPlan::operations).forEach { operation ->
+        put(operation.selectionKey(ArtifactType.RULE), mixedPlanExecutionCapability(operation))
+    }
+    bundle.userPlans.forEach { plan -> put(plan.selectionKey(), mixedPlanExecutionCapability(plan)) }
 }
 
 /** Skill 操作转为项目级勾选键。 */
@@ -174,6 +372,7 @@ private fun CentralUserSyncPlan.selectionKey(): MixedPlanItemKey =
  * @param loadUserSkillDiffPreview 用户点击用户级 Skill“查看 Diff”时的按需只读加载器。
  * @param loadMcpDiffPreview 用户点击项目级 MCP 操作“查看 Diff”时的旧计划证据复核加载器。
  * @param loadUserMcpDiffPreview 用户点击用户级 MCP 操作“查看 Diff”时的完整重规划加载器。
+ * @param loadUserRuleDiffPreview 用户点击用户级 Rule“查看 Diff”时的多文件协议重规划加载器。
  * @param onConfirm 用户确认后的安全计划回调。
  * @param onDismiss 用户取消确认窗口的回调。
  */
@@ -187,16 +386,21 @@ internal fun MixedSyncPlanDialog(
     loadUserSkillDiffPreview: suspend (CentralUserSyncPlan) -> List<com.ttxp.aisync.domain.SkillVariantFileDiff>,
     loadMcpDiffPreview: suspend (McpSyncPlanOperation) -> com.ttxp.aisync.domain.McpCentralComparison,
     loadUserMcpDiffPreview: suspend (CentralUserSyncPlan) -> com.ttxp.aisync.domain.McpCentralComparison,
+    loadUserRuleDiffPreview: suspend (CentralUserSyncPlan) -> List<com.ttxp.aisync.application.UserRuleFileDiffPreview>,
     onConfirm: (PreparedMixedExecution) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var validateMcpWithCli by remember(bundle) { mutableStateOf(false) }
-    var conflictOverwriteSkillSubscriptionIds by remember(bundle) { mutableStateOf<Set<String>>(emptySet()) }
+    val capabilities = remember(bundle, mcpSummariesByArtifactId) {
+        mixedPlanCapabilities(bundle, mcpSummariesByArtifactId)
+    }
+    var approvedOverwriteItemKeys by remember(bundle) { mutableStateOf<Set<MixedPlanItemKey>>(emptySet()) }
     var skillDiffState by remember(bundle) { mutableStateOf<SkillSyncDiffWindowState?>(null) }
     var mcpDiffState by remember(bundle) { mutableStateOf<McpSyncDiffWindowState?>(null) }
     var ruleDiffOperation by remember(bundle) { mutableStateOf<com.ttxp.aisync.domain.RuleSyncPlanOperation?>(null) }
+    var userRuleDiffState by remember(bundle) { mutableStateOf<UserRuleSyncDiffWindowState?>(null) }
     var selectedItemKeys by remember(bundle) {
-        mutableStateOf(defaultSelectedMixedPlanItemKeys(bundle))
+        mutableStateOf(defaultSelectedMixedPlanItemKeys(bundle, mcpSummariesByArtifactId))
     }
     var removedItemKeys by remember(bundle) { mutableStateOf<Set<MixedPlanItemKey>>(emptySet()) }
     val coroutineScope = rememberCoroutineScope()
@@ -216,14 +420,14 @@ internal fun MixedSyncPlanDialog(
         bundle,
         mcpSummariesByArtifactId,
         validateMcpWithCli,
-        conflictOverwriteSkillSubscriptionIds,
+        approvedOverwriteItemKeys,
         selectedItemKeys,
     ) {
         prepareMixedExecution(
             bundle = bundle,
             mcpSummariesByArtifactId = mcpSummariesByArtifactId,
             validateMcpWithCli = validateMcpWithCli,
-            conflictOverwriteSkillSubscriptionIds = conflictOverwriteSkillSubscriptionIds,
+            approvedOverwriteItemKeys = approvedOverwriteItemKeys,
             selectedItemKeys = selectedItemKeys,
         )
     }
@@ -253,12 +457,7 @@ internal fun MixedSyncPlanDialog(
     val allSkillOperations = visibleSkillPlans.flatMap(SyncPlan::operations)
     val allMcpOperations = visibleMcpPlans.flatMap(McpSyncPlan::operations)
     val allRuleOperations = visibleRulePlans.flatMap(RuleSyncPlan::operations)
-    val allStates = buildList {
-        addAll(allSkillOperations.map { operation -> operation.state })
-        addAll(allMcpOperations.map { operation -> operation.state })
-        addAll(allRuleOperations.map { operation -> operation.state })
-        addAll(visibleUserPlans.map(CentralUserSyncPlan::state))
-    }
+    val visibleCapabilities = capabilities.filterKeys { key -> key !in removedItemKeys }
     val totalOperationCount = allSkillOperations.size + allMcpOperations.size + allRuleOperations.size + visibleUserPlans.size
     val artifactIds = buildSet {
         allSkillOperations.forEach { add(it.artifactId) }
@@ -277,20 +476,26 @@ internal fun MixedSyncPlanDialog(
         allRuleOperations.forEach { add(it.targetTool.displayName) }
         visibleUserPlans.forEach { add(it.targetTool.displayName) }
     }.sorted().joinToString(" / ")
-    val selectedProjectSubscriptionIds = selectedItemKeys
-        .filterTo(linkedSetOf()) { key -> key.scope == MixedPlanItemScope.PROJECT }
-        .mapTo(linkedSetOf(), MixedPlanItemKey::stableId)
     // 即使用户把全部安全项取消勾选，也允许确认“本次不执行”，以便上层撤销由拖拽计划暂存的订阅。
-    val hasExplicitlyExcludedItems = allMixedPlanItemKeys(bundle).any { key -> key !in selectedItemKeys }
+    val hasExplicitlyExcludedItems = capabilities.any { (key, capability) ->
+        capability.mode == MixedPlanExecutionMode.DIRECT && key !in selectedItemKeys
+    }
 
     /** 更新单行二次确认状态；使用不可变集合替换以确保 Compose 正确重组。 */
     fun updateItemSelection(key: MixedPlanItemKey, checked: Boolean) {
         if (isBusy || key in removedItemKeys) return
         selectedItemKeys = if (checked) selectedItemKeys + key else selectedItemKeys - key
-        if (!checked && key.artifactType == ArtifactType.SKILL) {
-            // 取消执行项时同步撤销其高风险授权，避免用户重新勾选后沿用此前不可见的强制覆盖选择。
-            conflictOverwriteSkillSubscriptionIds = conflictOverwriteSkillSubscriptionIds - key.stableId
+        if (!checked) {
+            // 取消执行项时同步撤销高风险授权，避免重新勾选后沿用此前不可见的覆盖选择。
+            approvedOverwriteItemKeys = approvedOverwriteItemKeys - key
         }
+    }
+
+    /** 高风险卡只提供这一处授权入口；勾选同时纳入执行，取消同时撤销执行选择。 */
+    fun updateOverwriteApproval(key: MixedPlanItemKey, approved: Boolean) {
+        if (isBusy || key in removedItemKeys) return
+        approvedOverwriteItemKeys = if (approved) approvedOverwriteItemKeys + key else approvedOverwriteItemKeys - key
+        selectedItemKeys = if (approved) selectedItemKeys + key else selectedItemKeys - key
     }
 
     /** 从本次确认清单移除一行；该动作不调用任何仓储或文件写入服务。 */
@@ -298,9 +503,7 @@ internal fun MixedSyncPlanDialog(
         if (isBusy) return
         selectedItemKeys = selectedItemKeys - key
         removedItemKeys = removedItemKeys + key
-        if (key.artifactType == ArtifactType.SKILL) {
-            conflictOverwriteSkillSubscriptionIds = conflictOverwriteSkillSubscriptionIds - key.stableId
-        }
+        approvedOverwriteItemKeys = approvedOverwriteItemKeys - key
     }
 
     SyncPlanConfirmationWindow(
@@ -312,38 +515,47 @@ internal fun MixedSyncPlanDialog(
         toolNames = toolNames,
         metrics = listOf(
             SyncPlanMetric(
-                label = "可执行",
-                value = prepared.skillPlans.sumOf { plan -> plan.operations.size } +
-                    prepared.mcpPlans.sumOf { plan -> plan.operations.size } +
-                    prepared.rulePlans.sumOf { plan -> plan.operations.size } + prepared.userPlans.size,
+                label = "本次执行",
+                value = prepared.executionItemCount,
                 color = SyncSuccess,
             ),
             SyncPlanMetric(
-                label = "冲突",
-                value = allStates.count { state -> state in setOf(SyncState.CONFLICT, SyncState.UNMANAGED) },
-                color = SyncConflict,
-            ),
-            SyncPlanMetric(
-                label = "待创建",
-                value = allStates.count { state -> state == SyncState.MISSING },
+                label = "需逐卡确认",
+                value = visibleCapabilities.count { (key, capability) ->
+                    capability.mode == MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL &&
+                        key !in approvedOverwriteItemKeys
+                },
                 color = SyncPending,
             ),
             SyncPlanMetric(
-                label = "本地修改",
-                value = allStates.count { state -> state == SyncState.LOCAL_MODIFIED },
+                label = "不可执行",
+                value = visibleCapabilities.values.count { capability -> capability.mode == MixedPlanExecutionMode.BLOCKED },
                 color = SyncConflict,
+            ),
+            SyncPlanMetric(
+                label = "无需执行",
+                value = visibleCapabilities.values.count { capability -> capability.mode == MixedPlanExecutionMode.NO_ACTION },
+                color = SyncSuccess,
             ),
         ),
         warning = buildList {
             // 计划风险跟随各协议、项目和具体操作展示；顶部只保留无法归属到单行的全局读取或执行错误。
             bundle.userLevelDiscoveryWarning?.takeIf(String::isNotBlank)?.let(::add)
             executionError?.takeIf(String::isNotBlank)?.let(::add)
+            val unapprovedCount = visibleCapabilities.count { (key, capability) ->
+                capability.mode == MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL && key !in approvedOverwriteItemKeys
+            }
+            val blockedCount = visibleCapabilities.values.count { capability -> capability.mode == MixedPlanExecutionMode.BLOCKED }
+            if (unapprovedCount > 0) add("有 $unapprovedCount 项需要逐卡确认覆盖，当前不会执行。")
+            if (blockedCount > 0) add("有 $blockedCount 项当前不可执行，确认后仍会保留现场内容。")
         }.joinToString(" ").ifBlank { null },
         isBusy = isBusy,
         confirmEnabled = !prepared.isEmpty || hasExplicitlyExcludedItems,
         onConfirm = { onConfirm(prepared) },
         onDismiss = onDismiss,
         windowTitle = "同步计划",
+        confirmButtonLabel = "执行已选 ${prepared.executionItemCount} 项",
+        finalConfirmationText = "确认后只执行当前明确勾选的 ${prepared.executionItemCount} 项；未授权高风险操作、不可执行和已同步项不会进入执行器。执行器仍会重新规划、校验 Hash、备份并在失败时回滚。",
         showScopeFacts = false,
         footerConfirmation = {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -402,9 +614,12 @@ internal fun MixedSyncPlanDialog(
                         } else {
                             UserTargetPlanPanel(
                                 plans = userPlans,
+                                capabilities = capabilities,
                                 selectedItemKeys = selectedItemKeys,
+                                approvedOverwriteItemKeys = approvedOverwriteItemKeys,
                                 selectionEnabled = !isBusy,
                                 onSelectionChange = ::updateItemSelection,
+                                onOverwriteApprovalChange = ::updateOverwriteApproval,
                                 onRemove = ::removeItem,
                                 modifier = Modifier.fillMaxWidth(),
                                 embeddedInParentScroll = true,
@@ -440,17 +655,21 @@ internal fun MixedSyncPlanDialog(
                                 visibleSkillPlans.forEach { plan ->
                                     UnifiedPlanGroupHeader(plan.projectName, plan.operations.size)
                                     plan.operations.forEach { operation ->
+                                        val itemKey = operation.selectionKey(ArtifactType.SKILL)
                                         UnifiedPlanOperationCard(
                                             presentation = operation.toUnifiedPresentation(
                                                 scopeLabel = plan.projectName,
                                                 userLevelExists = operation.subscriptionId in bundle.userLevelExistingSubscriptionIds,
+                                                capability = capabilities.getValue(itemKey),
                                             ),
-                                            selected = operation.subscriptionId in selectedProjectSubscriptionIds,
+                                            selected = itemKey in selectedItemKeys,
+                                            overwriteApproved = itemKey in approvedOverwriteItemKeys,
                                             selectionEnabled = !isBusy,
                                             onSelectionChange = { checked ->
-                                                updateItemSelection(operation.selectionKey(ArtifactType.SKILL), checked)
+                                                updateItemSelection(itemKey, checked)
                                             },
-                                            onRemove = { removeItem(operation.selectionKey(ArtifactType.SKILL)) },
+                                            onOverwriteApprovalChange = { approved -> updateOverwriteApproval(itemKey, approved) },
+                                            onRemove = { removeItem(itemKey) },
                                             onViewDiff = {
                                             // 先打开加载态子窗口，再在当前确认窗的协程作用域内按需读取正文。
                                             // 结果回来时只更新仍然打开的同一操作，用户提前关闭后不得被异步结果重新弹出。
@@ -476,27 +695,6 @@ internal fun MixedSyncPlanDialog(
                                                     }
                                             }
                                         },
-                                            forceOverwrite = operation.subscriptionId in conflictOverwriteSkillSubscriptionIds,
-                                            // “目标缺失/创建”没有可覆盖的现场；只有具备目标 Hash、可信
-                                            // 基线和 Diff 的 Skill 本地修改或双边冲突才提供强制覆盖控件。
-                                            onForceOverwriteChange = if (shouldShowConflictOverwriteControl(operation)) {
-                                                { checked ->
-                                                    if (!isBusy) {
-                                                        conflictOverwriteSkillSubscriptionIds = if (checked) {
-                                                            conflictOverwriteSkillSubscriptionIds + operation.subscriptionId
-                                                        } else {
-                                                            conflictOverwriteSkillSubscriptionIds - operation.subscriptionId
-                                                        }
-                                                        if (checked) {
-                                                            // 覆盖授权同时把本条操作纳入本次执行范围。
-                                                            selectedItemKeys = selectedItemKeys +
-                                                                operation.selectionKey(ArtifactType.SKILL)
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                null
-                                            },
                                         )
                                     }
                                 }
@@ -510,9 +708,12 @@ internal fun MixedSyncPlanDialog(
                         } else {
                             UserTargetPlanPanel(
                                 plans = userPlans,
+                                capabilities = capabilities,
                                 selectedItemKeys = selectedItemKeys,
+                                approvedOverwriteItemKeys = approvedOverwriteItemKeys,
                                 selectionEnabled = !isBusy,
                                 onSelectionChange = ::updateItemSelection,
+                                onOverwriteApprovalChange = ::updateOverwriteApproval,
                                 onRemove = ::removeItem,
                                 modifier = Modifier.fillMaxWidth(),
                                 embeddedInParentScroll = true,
@@ -548,18 +749,22 @@ internal fun MixedSyncPlanDialog(
                                 visibleMcpPlans.forEach { plan ->
                                     UnifiedPlanGroupHeader(plan.projectName, plan.operations.size)
                                     plan.operations.forEach { operation ->
+                                        val itemKey = operation.selectionKey(ArtifactType.MCP)
                                         UnifiedPlanOperationCard(
                                             presentation = operation.toUnifiedPresentation(
                                                 scopeLabel = plan.projectName,
                                                 userLevelExists = operation.subscriptionId in bundle.userLevelExistingSubscriptionIds,
                                                 summary = mcpSummariesByArtifactId[operation.artifactId],
+                                                capability = capabilities.getValue(itemKey),
                                             ),
-                                            selected = operation.subscriptionId in selectedProjectSubscriptionIds,
+                                            selected = itemKey in selectedItemKeys,
+                                            overwriteApproved = itemKey in approvedOverwriteItemKeys,
                                             selectionEnabled = !isBusy,
                                             onSelectionChange = { checked ->
-                                                updateItemSelection(operation.selectionKey(ArtifactType.MCP), checked)
+                                                updateItemSelection(itemKey, checked)
                                             },
-                                            onRemove = { removeItem(operation.selectionKey(ArtifactType.MCP)) },
+                                            onOverwriteApprovalChange = { approved -> updateOverwriteApproval(itemKey, approved) },
+                                            onRemove = { removeItem(itemKey) },
                                             onViewDiff = {
                                                 val target = McpSyncDiffTarget(
                                                     stableKey = "project:${operation.subscriptionId}",
@@ -600,28 +805,60 @@ internal fun MixedSyncPlanDialog(
                         } else {
                             UserTargetPlanPanel(
                                 plans = userPlans,
+                                capabilities = capabilities,
                                 selectedItemKeys = selectedItemKeys,
+                                approvedOverwriteItemKeys = approvedOverwriteItemKeys,
                                 selectionEnabled = !isBusy,
                                 onSelectionChange = ::updateItemSelection,
+                                onOverwriteApprovalChange = ::updateOverwriteApproval,
                                 onRemove = ::removeItem,
                                 modifier = Modifier.fillMaxWidth(),
                                 embeddedInParentScroll = true,
+                                onViewDiff = { plan ->
+                                    val target = UserRuleSyncDiffTarget(
+                                        stableKey = "user:${plan.artifactId}:${plan.targetTool.name}",
+                                        artifactName = plan.artifactName,
+                                        targetTool = plan.targetTool,
+                                        targetPath = requireNotNull(plan.targetPath).toString(),
+                                    )
+                                    userRuleDiffState = UserRuleSyncDiffWindowState(target = target)
+                                    coroutineScope.launch {
+                                        runCatching { loadUserRuleDiffPreview(plan) }
+                                            .onSuccess { files ->
+                                                if (userRuleDiffState?.target?.stableKey == target.stableKey) {
+                                                    userRuleDiffState = UserRuleSyncDiffWindowState(target, files)
+                                                }
+                                            }
+                                            .onFailure { error ->
+                                                if (userRuleDiffState?.target?.stableKey == target.stableKey) {
+                                                    userRuleDiffState = UserRuleSyncDiffWindowState(
+                                                        target = target,
+                                                        error = error.message ?: "生成用户级 Rule Diff 失败。",
+                                                    )
+                                                }
+                                            }
+                                    }
+                                },
                             )
                             if (allRuleOperations.isNotEmpty()) {
                                 visibleRulePlans.forEach { plan ->
                                     UnifiedPlanGroupHeader(plan.projectName, plan.operations.size)
                                     plan.operations.forEach { operation ->
+                                        val itemKey = operation.selectionKey(ArtifactType.RULE)
                                         UnifiedPlanOperationCard(
                                             presentation = operation.toUnifiedPresentation(
                                                 scopeLabel = plan.projectName,
                                                 userLevelExists = operation.subscriptionId in bundle.userLevelExistingSubscriptionIds,
+                                                capability = capabilities.getValue(itemKey),
                                             ),
-                                            selected = operation.subscriptionId in selectedProjectSubscriptionIds,
+                                            selected = itemKey in selectedItemKeys,
+                                            overwriteApproved = itemKey in approvedOverwriteItemKeys,
                                             selectionEnabled = !isBusy,
                                             onSelectionChange = { checked ->
-                                                updateItemSelection(operation.selectionKey(ArtifactType.RULE), checked)
+                                                updateItemSelection(itemKey, checked)
                                             },
-                                            onRemove = { removeItem(operation.selectionKey(ArtifactType.RULE)) },
+                                            onOverwriteApprovalChange = { approved -> updateOverwriteApproval(itemKey, approved) },
+                                            onRemove = { removeItem(itemKey) },
                                             onViewDiff = (operation.contentDiff ?: operation.auxiliaryContainerDiff)?.let {
                                                 { ruleDiffOperation = operation }
                                             },
@@ -646,6 +883,9 @@ internal fun MixedSyncPlanDialog(
             ruleDiffOperation?.let { operation ->
                 RuleSyncDiffWindow(operation = operation, onDismiss = { ruleDiffOperation = null })
             }
+            userRuleDiffState?.let { state ->
+                UserRuleSyncDiffWindow(state = state, onDismiss = { userRuleDiffState = null })
+            }
         }
     }
 }
@@ -653,61 +893,46 @@ internal fun MixedSyncPlanDialog(
 /**
  * 复用旧同步中心已经验证过的放行规则，生成真正可提交执行器的计划。
  *
- * UNMANAGED 随用户对整份计划的最终确认默认进入执行集合，并继续转换为精确订阅 ID 授权；真正的
- * `LOCAL_MODIFIED` 和 `CONFLICT` 不借用该默认接管。只有同时位于
- * [conflictOverwriteSkillSubscriptionIds] 且具备完整 Hash、基线和 Diff 证据的 Skill 本地修改或
- * 双边冲突可进入执行集合。MCP 缺少 SecretRef/摘要异常、Rule 不兼容/执行协议未开放仍固定阻断。Skill 文件删除也
- * 随整份计划的最终确认默认接受，后端继续通过 [PreparedMixedExecution.confirmDeletes] 传递明确授权。
+ * 所有计划先通过 [mixedPlanCapabilities] 得到唯一执行资格。直接执行项必须被选中；覆盖项必须同时
+ * 被选中且存在逐卡授权；阻断和无变化项永远不会进入执行器。这样即使调用方传入过期或伪造的选择
+ * 集合，安全过滤也不会与卡片显示语义分叉。Skill 文件删除仍随最终确认通过现有独立授权传递。
  */
 internal fun prepareMixedExecution(
     bundle: MixedSyncPlanBundle,
     mcpSummariesByArtifactId: Map<String, McpCentralArtifactSummary>,
-    selectedItemKeys: Set<MixedPlanItemKey> = allMixedPlanItemKeys(bundle),
+    selectedItemKeys: Set<MixedPlanItemKey> = defaultSelectedMixedPlanItemKeys(bundle, mcpSummariesByArtifactId),
     validateMcpWithCli: Boolean = false,
-    conflictOverwriteSkillSubscriptionIds: Set<String> = emptySet(),
+    approvedOverwriteItemKeys: Set<MixedPlanItemKey> = emptySet(),
 ): PreparedMixedExecution {
+    val capabilities = mixedPlanCapabilities(bundle, mcpSummariesByArtifactId)
+
+    /** 同时校验选择和授权；覆盖项缺少任意一项都明确归入“未授权”，不会静默降级为普通选择。 */
+    fun isExecutable(key: MixedPlanItemKey): Boolean = when (capabilities.getValue(key).mode) {
+        MixedPlanExecutionMode.DIRECT -> key in selectedItemKeys
+        MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL ->
+            key in selectedItemKeys && key in approvedOverwriteItemKeys
+        MixedPlanExecutionMode.BLOCKED, MixedPlanExecutionMode.NO_ACTION -> false
+    }
+
     val skillPlans = bundle.skillPlans.mapNotNull { plan ->
         val operations = plan.operations.filter { operation ->
-            operation.selectionKey(ArtifactType.SKILL) in selectedItemKeys &&
-                (
-                    operation.operationType != SyncOperationType.CONFLICT ||
-                        operation.state == SyncState.UNMANAGED ||
-                        (
-                            operation.isEligibleConflictOverwrite() &&
-                                operation.subscriptionId in conflictOverwriteSkillSubscriptionIds
-                            )
-                    )
+            isExecutable(operation.selectionKey(ArtifactType.SKILL))
         }
         plan.copy(operations = operations).takeIf { operations.isNotEmpty() }
     }
     val mcpPlans = bundle.mcpPlans.mapNotNull { plan ->
         val operations = plan.operations.filter { operation ->
-            val summary = mcpSummariesByArtifactId[operation.artifactId]
-            val metadataSafe = summary?.missingSecretRefKeys.orEmpty().isEmpty() &&
-                summary?.warnings.orEmpty().isEmpty()
-            val operationSafe = operation.operationType != SyncOperationType.CONFLICT ||
-                operation.state == SyncState.UNMANAGED
-            operation.selectionKey(ArtifactType.MCP) in selectedItemKeys && metadataSafe && operationSafe
+            isExecutable(operation.selectionKey(ArtifactType.MCP))
         }
         plan.copy(operations = operations).takeIf { operations.isNotEmpty() }
     }
     val rulePlans = bundle.rulePlans.mapNotNull { plan ->
         val operations = plan.operations.filter { operation ->
-            val operationSafe = operation.operationType != SyncOperationType.CONFLICT ||
-                operation.state == SyncState.UNMANAGED
-            operation.selectionKey(ArtifactType.RULE) in selectedItemKeys &&
-                operation.executionSupported && operation.compatibility.allowed && operationSafe
+            isExecutable(operation.selectionKey(ArtifactType.RULE))
         }
         plan.copy(operations = operations).takeIf { operations.isNotEmpty() }
     }
-    val userPlans = bundle.userPlans.filter { plan ->
-        plan.selectionKey() in selectedItemKeys &&
-            plan.executionSupported &&
-            (
-                plan.operationType != SyncOperationType.CONFLICT ||
-                    plan.state == SyncState.UNMANAGED
-                )
-    }
+    val userPlans = bundle.userPlans.filter { plan -> isExecutable(plan.selectionKey()) }
     return PreparedMixedExecution(
         skillPlans = skillPlans,
         mcpPlans = mcpPlans,
@@ -717,7 +942,8 @@ internal fun prepareMixedExecution(
             .mapTo(linkedSetOf()) { operation -> operation.subscriptionId },
         conflictOverwriteSkillSubscriptionIds = skillPlans.flatMap(SyncPlan::operations)
             .filter { operation ->
-                operation.isEligibleConflictOverwrite() && operation.subscriptionId in conflictOverwriteSkillSubscriptionIds
+                operation.isEligibleConflictOverwrite() &&
+                    operation.selectionKey(ArtifactType.SKILL) in approvedOverwriteItemKeys
             }
             .mapTo(linkedSetOf(), SyncPlanOperation::subscriptionId),
         unmanagedMcpSubscriptionIds = mcpPlans.flatMap(McpSyncPlan::operations)
@@ -726,10 +952,25 @@ internal fun prepareMixedExecution(
         unmanagedRuleSubscriptionIds = rulePlans.flatMap(RuleSyncPlan::operations)
             .filter { operation -> operation.state == SyncState.UNMANAGED }
             .mapTo(linkedSetOf()) { operation -> operation.subscriptionId },
+        agentsAppendRuleSubscriptionIds = rulePlans.flatMap(RuleSyncPlan::operations)
+            .filter { operation ->
+                operation.auxiliaryAppendApprovalRequired &&
+                    operation.selectionKey(ArtifactType.RULE) in approvedOverwriteItemKeys
+            }
+            .mapTo(linkedSetOf(), RuleSyncPlanOperation::subscriptionId),
         userPlans = userPlans,
-        allowUserUnmanagedOverwrite = true,
+        allowUserUnmanagedOverwrite = userPlans.any { plan -> plan.state == SyncState.UNMANAGED },
         confirmDeletes = true,
         validateMcpWithCli = validateMcpWithCli,
+        displayedItemCount = capabilities.size,
+        unapprovedOverwriteCount = capabilities.count { (key, capability) ->
+            capability.mode == MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL && !isExecutable(key)
+        },
+        blockedItemCount = capabilities.values.count { capability -> capability.mode == MixedPlanExecutionMode.BLOCKED },
+        noActionItemCount = capabilities.values.count { capability -> capability.mode == MixedPlanExecutionMode.NO_ACTION },
+        unselectedDirectItemCount = capabilities.count { (key, capability) ->
+            capability.mode == MixedPlanExecutionMode.DIRECT && key !in selectedItemKeys
+        },
     )
 }
 
@@ -746,14 +987,17 @@ internal fun prepareMixedExecution(
  * @param onRemove 用户从本次确认清单移除一项时的回调，不删除订阅或目标文件。
  * @param modifier 面板尺寸策略。
  * @param embeddedInParentScroll 是否由统一计划父容器负责整体滚动；为 `true` 时按内容自然展开。
- * @param onViewDiff 当前协议用户级计划按需打开完整只读 Diff 的回调；Rule 保持为空。
+ * @param onViewDiff 当前协议用户级计划按需打开完整只读 Diff 的回调。
  */
 @Composable
 private fun UserTargetPlanPanel(
     plans: List<CentralUserSyncPlan>,
+    capabilities: Map<MixedPlanItemKey, MixedPlanExecutionCapability>,
     selectedItemKeys: Set<MixedPlanItemKey>,
+    approvedOverwriteItemKeys: Set<MixedPlanItemKey>,
     selectionEnabled: Boolean,
     onSelectionChange: (MixedPlanItemKey, Boolean) -> Unit,
+    onOverwriteApprovalChange: (MixedPlanItemKey, Boolean) -> Unit,
     onRemove: (MixedPlanItemKey) -> Unit,
     modifier: Modifier = Modifier.fillMaxWidth().heightIn(max = 190.dp),
     embeddedInParentScroll: Boolean = false,
@@ -769,9 +1013,12 @@ private fun UserTargetPlanPanel(
             plans.forEach { plan ->
                 UserTargetPlanCard(
                     plan,
+                    capabilities,
                     selectedItemKeys,
+                    approvedOverwriteItemKeys,
                     selectionEnabled,
                     onSelectionChange,
+                    onOverwriteApprovalChange,
                     onRemove,
                     onViewDiff,
                 )
@@ -787,9 +1034,12 @@ private fun UserTargetPlanPanel(
                 ) { plan ->
                     UserTargetPlanCard(
                         plan,
+                        capabilities,
                         selectedItemKeys,
+                        approvedOverwriteItemKeys,
                         selectionEnabled,
                         onSelectionChange,
+                        onOverwriteApprovalChange,
                         onRemove,
                         onViewDiff,
                     )
@@ -803,21 +1053,28 @@ private fun UserTargetPlanPanel(
 @Composable
 private fun UserTargetPlanCard(
     plan: CentralUserSyncPlan,
+    capabilities: Map<MixedPlanItemKey, MixedPlanExecutionCapability>,
     selectedItemKeys: Set<MixedPlanItemKey>,
+    approvedOverwriteItemKeys: Set<MixedPlanItemKey>,
     selectionEnabled: Boolean,
     onSelectionChange: (MixedPlanItemKey, Boolean) -> Unit,
+    onOverwriteApprovalChange: (MixedPlanItemKey, Boolean) -> Unit,
     onRemove: (MixedPlanItemKey) -> Unit,
     onViewDiff: ((CentralUserSyncPlan) -> Unit)?,
 ) {
     val itemKey = plan.selectionKey()
     UnifiedPlanOperationCard(
-        presentation = plan.toUnifiedPresentation(),
+        presentation = plan.toUnifiedPresentation(capabilities.getValue(itemKey)),
         selected = itemKey in selectedItemKeys,
+        overwriteApproved = itemKey in approvedOverwriteItemKeys,
         selectionEnabled = selectionEnabled,
         onSelectionChange = { checked -> onSelectionChange(itemKey, checked) },
+        onOverwriteApprovalChange = { approved -> onOverwriteApprovalChange(itemKey, approved) },
         onRemove = { onRemove(itemKey) },
         onViewDiff = onViewDiff?.takeIf {
-            plan.fileDiffs.isNotEmpty() || plan.artifactType == ArtifactType.MCP
+            plan.fileDiffs.isNotEmpty() ||
+                plan.artifactType == ArtifactType.MCP ||
+                (plan.artifactType == ArtifactType.RULE && plan.ruleFiles.isNotEmpty())
         }?.let { callback ->
             { callback(plan) }
         },
@@ -853,6 +1110,8 @@ private data class UnifiedPlanPresentation(
     val targetTool: ToolType,
     val targetPath: String,
     val state: SyncState,
+    /** 面向用户的整体 Bundle 状态；Codex 辅助文件待修复时覆盖正文自身的“已同步”。 */
+    val stateLabel: String,
     val operationLabel: String,
     val centralHash: String,
     val targetHash: String?,
@@ -861,41 +1120,44 @@ private data class UnifiedPlanPresentation(
     val fileDiffs: List<FileDiff> = emptyList(),
     val differenceLines: List<String> = emptyList(),
     val userLevelExists: Boolean = false,
+    /** 统一执行资格决定卡片颜色、控件和最终过滤，不能由原始状态在渲染时重新推断。 */
+    val capability: MixedPlanExecutionCapability,
 )
 
-/**
- * 判断统一计划卡是否应展示 Skill 强制覆盖授权。
- *
- * CREATE/MISSING 没有既有目标可覆盖；读取错误形成的无证据冲突也不能展示一个永远无法生效的控件。
- * 有可信基线的 LOCAL_MODIFIED 与双边 CONFLICT 均可逐项选择放弃项目修改并恢复中央版本。
- * 该门槛与执行准备阶段共用领域证据判断，避免 UI 与安全过滤规则漂移。
- */
-internal fun shouldShowConflictOverwriteControl(operation: SyncPlanOperation): Boolean =
-    operation.isEligibleConflictOverwrite()
-
 /** 把一次性用户级计划投影为统一卡片；真实执行仍保留 [CentralUserSyncPlan]。 */
-private fun CentralUserSyncPlan.toUnifiedPresentation(): UnifiedPlanPresentation = UnifiedPlanPresentation(
+private fun CentralUserSyncPlan.toUnifiedPresentation(
+    capability: MixedPlanExecutionCapability,
+): UnifiedPlanPresentation = UnifiedPlanPresentation(
     stableKey = "user:$artifactId:${targetTool.name}",
     scopeLabel = "当前用户",
     artifactName = artifactName,
     targetTool = targetTool,
     targetPath = targetPath?.toString() ?: "无可执行目标",
     state = state,
+    stateLabel = state.displayName,
     operationLabel = operationType.mixedPlanDisplayName(),
     centralHash = centralContentHash,
     targetHash = targetContentHash,
     baselineHash = null,
     warnings = listOf(explanation),
     fileDiffs = fileDiffs,
-    differenceLines = mcpDifferences.map { difference ->
-        "${difference.fieldPath}：${difference.beforeSummary ?: "不存在"} → ${difference.afterSummary ?: "不存在"}"
+    differenceLines = if (artifactType == ArtifactType.RULE) {
+        ruleFiles.filter { file -> file.previousHash != file.desiredHash }.map { file ->
+            "${file.role}：${file.previousHash?.take(12) ?: "不存在"} → ${file.desiredHash.take(12)}"
+        }
+    } else {
+        mcpDifferences.map { difference ->
+            "${difference.fieldPath}：${difference.beforeSummary ?: "不存在"} → ${difference.afterSummary ?: "不存在"}"
+        }
     },
+    capability = capability,
 )
 
 /** 把项目级 Skill 操作投影为统一卡片，保留文件差异和用户级重复提示。 */
 private fun SyncPlanOperation.toUnifiedPresentation(
     scopeLabel: String,
     userLevelExists: Boolean,
+    capability: MixedPlanExecutionCapability,
 ): UnifiedPlanPresentation = UnifiedPlanPresentation(
     stableKey = "project:$subscriptionId",
     scopeLabel = scopeLabel,
@@ -903,6 +1165,7 @@ private fun SyncPlanOperation.toUnifiedPresentation(
     targetTool = targetTool,
     targetPath = targetPath.toString(),
     state = state,
+    stateLabel = state.displayName,
     operationLabel = operationType.mixedPlanDisplayName(),
     centralHash = centralHash,
     targetHash = targetHash,
@@ -910,6 +1173,7 @@ private fun SyncPlanOperation.toUnifiedPresentation(
     warnings = warnings,
     fileDiffs = fileDiffs,
     userLevelExists = userLevelExists,
+    capability = capability,
 )
 
 /** 把项目级 MCP 操作投影为统一卡片，结构化差异使用与用户级相同的文本位置。 */
@@ -917,6 +1181,7 @@ private fun McpSyncPlanOperation.toUnifiedPresentation(
     scopeLabel: String,
     userLevelExists: Boolean,
     summary: McpCentralArtifactSummary?,
+    capability: MixedPlanExecutionCapability,
 ): UnifiedPlanPresentation = UnifiedPlanPresentation(
     stableKey = "project:$subscriptionId",
     scopeLabel = scopeLabel,
@@ -924,6 +1189,7 @@ private fun McpSyncPlanOperation.toUnifiedPresentation(
     targetTool = targetTool,
     targetPath = targetPath.toString(),
     state = state,
+    stateLabel = state.displayName,
     operationLabel = operationType.mixedPlanDisplayName(),
     centralHash = centralHash,
     targetHash = targetServerHash,
@@ -939,12 +1205,14 @@ private fun McpSyncPlanOperation.toUnifiedPresentation(
         "${difference.fieldPath}：${difference.beforeSummary ?: "不存在"} → ${difference.afterSummary ?: "不存在"}"
     },
     userLevelExists = userLevelExists,
+    capability = capability,
 )
 
 /** 把项目级 Rule 操作投影为统一卡片；正文与 AGENTS 辅助入口 Diff 仍由专用窗口分面展示。 */
 private fun RuleSyncPlanOperation.toUnifiedPresentation(
     scopeLabel: String,
     userLevelExists: Boolean,
+    capability: MixedPlanExecutionCapability,
 ): UnifiedPlanPresentation = UnifiedPlanPresentation(
     stableKey = "project:$subscriptionId",
     scopeLabel = scopeLabel,
@@ -952,7 +1220,12 @@ private fun RuleSyncPlanOperation.toUnifiedPresentation(
     targetTool = targetTool,
     targetPath = targetPath.toString(),
     state = state,
-    operationLabel = operationType.mixedPlanDisplayName(),
+    stateLabel = if (requiresReferencedBundleRepair()) "待更新" else state.displayName,
+    operationLabel = if (requiresReferencedBundleRepair() && operationType == SyncOperationType.NO_CHANGE) {
+        "更新辅助文件"
+    } else {
+        operationType.mixedPlanDisplayName()
+    },
     centralHash = centralHash,
     targetHash = targetHash,
     baselineHash = baselineTargetHash,
@@ -966,6 +1239,7 @@ private fun RuleSyncPlanOperation.toUnifiedPresentation(
             ?.let { add("AGENTS.md 引用存在差异，可打开 Diff 查看逐行内容。") }
     },
     userLevelExists = userLevelExists,
+    capability = capability,
 )
 
 /**
@@ -977,32 +1251,39 @@ private fun RuleSyncPlanOperation.toUnifiedPresentation(
  * @param onSelectionChange 勾选变化回调，只更新确认窗状态。
  * @param onRemove 从本次确认清单移除；不删除订阅或目标文件。
  * @param onViewDiff 打开协议专用只读 Diff；为空时不展示入口。
- * @param forceOverwrite 是否已授权覆盖项目级真实双边 Skill 冲突。
- * @param onForceOverwriteChange 覆盖授权回调；仅符合条件的项目级 Skill 非空。
+ * @param overwriteApproved 是否已经逐卡授权覆盖现有目标。
+ * @param onOverwriteApprovalChange 覆盖授权回调；仅执行方式要求覆盖确认时使用。
  */
 @Composable
 private fun UnifiedPlanOperationCard(
     presentation: UnifiedPlanPresentation,
     selected: Boolean,
+    overwriteApproved: Boolean,
     selectionEnabled: Boolean,
     onSelectionChange: (Boolean) -> Unit,
+    onOverwriteApprovalChange: (Boolean) -> Unit,
     onRemove: () -> Unit,
     onViewDiff: (() -> Unit)? = null,
-    forceOverwrite: Boolean = false,
-    onForceOverwriteChange: ((Boolean) -> Unit)? = null,
 ) {
     var detailsExpanded by remember(presentation.stableKey, presentation.fileDiffs, presentation.differenceLines) {
         mutableStateOf(false)
     }
-    val statusColor = when (presentation.state) {
-        SyncState.IN_SYNC -> SyncSuccess
-        SyncState.OUTDATED, SyncState.MISSING -> SyncPending
-        SyncState.LOCAL_MODIFIED, SyncState.CONFLICT, SyncState.UNMANAGED -> SyncConflict
+    val statusColor = when (presentation.capability.mode) {
+        MixedPlanExecutionMode.NO_ACTION -> SyncSuccess
+        MixedPlanExecutionMode.DIRECT, MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL -> SyncPending
+        MixedPlanExecutionMode.BLOCKED -> SyncConflict
     }
-    val cardColor = when (presentation.state) {
-        SyncState.IN_SYNC -> Color(0xFFF3FAF6)
-        SyncState.OUTDATED, SyncState.MISSING -> Color(0xFFFFFBEB)
-        SyncState.LOCAL_MODIFIED, SyncState.CONFLICT, SyncState.UNMANAGED -> Color(0xFFFEF2F2)
+    val cardColor = when (presentation.capability.mode) {
+        MixedPlanExecutionMode.NO_ACTION -> Color(0xFFF3FAF6)
+        MixedPlanExecutionMode.DIRECT, MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL -> Color(0xFFFFFBEB)
+        MixedPlanExecutionMode.BLOCKED -> Color(0xFFFEF2F2)
+    }
+    val executionLabel = when (presentation.capability.mode) {
+        MixedPlanExecutionMode.DIRECT -> "可执行"
+        MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL ->
+            if (overwriteApproved) "已确认执行" else "需逐卡确认"
+        MixedPlanExecutionMode.BLOCKED -> "不可执行"
+        MixedPlanExecutionMode.NO_ACTION -> "无需执行"
     }
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -1016,11 +1297,20 @@ private fun UnifiedPlanOperationCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Checkbox(
-                    checked = selected,
-                    enabled = selectionEnabled,
-                    onCheckedChange = onSelectionChange,
-                )
+                when (presentation.capability.mode) {
+                    MixedPlanExecutionMode.DIRECT -> Checkbox(
+                        checked = selected,
+                        enabled = selectionEnabled,
+                        onCheckedChange = onSelectionChange,
+                    )
+                    MixedPlanExecutionMode.BLOCKED, MixedPlanExecutionMode.NO_ACTION -> Checkbox(
+                        checked = false,
+                        enabled = false,
+                        onCheckedChange = null,
+                    )
+                    // 高风险卡只在正文显示带完整含义的授权控件，避免两个复选框表达相互矛盾的状态。
+                    MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL -> Unit
+                }
                 Text(
                     "${presentation.artifactName} → ${presentation.targetTool.displayName}",
                     modifier = Modifier.weight(1f),
@@ -1039,7 +1329,7 @@ private fun UnifiedPlanOperationCard(
                     Text("用户级已存在", color = SyncPending, fontSize = 8.sp, fontWeight = FontWeight.SemiBold)
                 }
                 Text(
-                    "${presentation.operationLabel} · ${presentation.state.displayName}",
+                    "${presentation.operationLabel} · ${presentation.stateLabel} · $executionLabel",
                     color = statusColor,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1060,6 +1350,12 @@ private fun UnifiedPlanOperationCard(
                     fontSize = 9.sp,
                 )
             }
+            Text(
+                presentation.capability.reason,
+                color = statusColor,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
             Text(
                 presentation.targetPath,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1108,14 +1404,19 @@ private fun UnifiedPlanOperationCard(
                     if (detailCount > 20) Text("另有 ${detailCount - 20} 项。", fontSize = 8.sp)
                 }
             }
-            if (onForceOverwriteChange != null) {
+            if (presentation.capability.mode == MixedPlanExecutionMode.REQUIRES_OVERWRITE_APPROVAL) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
-                        checked = forceOverwrite,
+                        checked = overwriteApproved,
                         enabled = selectionEnabled,
-                        onCheckedChange = onForceOverwriteChange,
+                        onCheckedChange = onOverwriteApprovalChange,
                     )
-                    Text("强制使用中央版本覆盖项目 Skill", color = SyncConflict, fontSize = 9.sp)
+                    Text(
+                        requireNotNull(presentation.capability.approvalLabel),
+                        color = SyncPending,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
         }

@@ -1,19 +1,25 @@
 package com.ttxp.aisync.ui.update
 
 import com.ttxp.aisync.domain.ApplicationUpdateCheckResult
+import com.ttxp.aisync.domain.ApplicationVersion
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 判断全局导航是否需要提示存在新版。
+ * 判断全局导航和设置区块是否需要提示存在新版。
  *
  * 该投影只认已经完成版本比较的 [ApplicationUpdateCheckResult.UpdateAvailable]。尚未检查、检查失败或
- * 本地版本不低于线上版本时都不得显示感叹号，避免把网络故障误报成可更新状态。
+ * 本地版本不低于线上版本时都不得显示感叹号，避免把网络故障误报成可更新状态。用户已忽略的
+ * 版本及其更低版本同样保持安静；只有远端版本继续升高时才恢复提醒。
  *
  * @param result 当前进程共享的最近一次更新检查结果；`null` 表示检查尚未产生结果。
- * @return 仅当 GitHub 最新正式版高于当前安装版时返回 `true`。
+ * @param ignoredVersion 用户明确忽略的最高远端版本；`null` 表示从未忽略。
+ * @return 仅当 GitHub 最新正式版高于当前安装版且高于被忽略版本时返回 `true`。
  */
-internal fun hasAvailableApplicationUpdate(result: ApplicationUpdateCheckResult?): Boolean =
-    result is ApplicationUpdateCheckResult.UpdateAvailable
+internal fun shouldNotifyApplicationUpdate(
+    result: ApplicationUpdateCheckResult?,
+    ignoredVersion: ApplicationVersion?,
+): Boolean = result is ApplicationUpdateCheckResult.UpdateAvailable &&
+    (ignoredVersion == null || result.release.version > ignoredVersion)
 
 /**
  * 保护启动检查、指南和设置页共用的单次更新请求，防止快速点击或首次组合竞争产生并发网络访问。

@@ -23,12 +23,14 @@ import com.ttxp.aisync.infrastructure.FileHasher
 import com.ttxp.aisync.infrastructure.ManagedRuleBlockCodec
 import com.ttxp.aisync.infrastructure.EncodedRuleAgentsEntry
 import com.ttxp.aisync.infrastructure.RuleAgentsEntryCodec
+import com.ttxp.aisync.infrastructure.RuleAgentsMutationType
 import com.ttxp.aisync.infrastructure.RuleCanonicalCodec
 import com.ttxp.aisync.infrastructure.RuleProjectManifestCodec
 import com.ttxp.aisync.infrastructure.RuleManifestContainer
 import com.ttxp.aisync.infrastructure.RuleManifestEntry
 import com.ttxp.aisync.infrastructure.RuleProjectManifest
 import com.ttxp.aisync.infrastructure.RuleTargetFormatRenderer
+import com.ttxp.aisync.infrastructure.UnsupportedRuleManifestVersionException
 import com.ttxp.aisync.infrastructure.database.CentralArtifactRepository
 import com.ttxp.aisync.infrastructure.database.ProjectRepository
 import com.ttxp.aisync.infrastructure.database.SqliteCentralArtifactRepository
@@ -38,6 +40,8 @@ import com.ttxp.aisync.infrastructure.database.SqliteSyncSubscriptionRepository
 import com.ttxp.aisync.infrastructure.database.SyncSubscriptionRepository
 import com.ttxp.aisync.infrastructure.database.UpsertSubscriptionCommand
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Locale
@@ -174,19 +178,34 @@ class RuleSyncPlanningService(
     /**
      * 为“从项目移除 Rule”生成一次性 DELETE 预览。
      *
-     * 本方法不会删除订阅或写项目。新模型只创建独立文件订阅；共享受管区块删除逻辑不再认领任何
-     * 新订阅。独立文件删除器尚未完成三端补偿协议时，调用方只能取消订阅，不能猜测删除项目文件。
+     * 本方法不会删除订阅或写项目。Codex Guidance 使用三文件 Bundle 删除快照，Cursor/Claude 使用
+     * 独立文件删除快照；不可达的历史共享受管区块仅保留兼容恢复，不得认领新订阅。
      *
+     * @param projectId 已登记项目 ID。
+     * @param artifactId 待移除中央 Rule ID。
+     * @param targetTool 当前物理订阅所属工具。
+     * @param agentsDraft 可选的 Codex `AGENTS.md` 内存草稿；不参与任何规划期写盘。
+     * @return 绑定实时磁盘 Hash、草稿 Hash 和期望 Bundle 终态的单操作删除计划。
      * @throws IllegalStateException 找不到唯一启用订阅、中央 Revision 或项目时抛出。
      */
-    fun buildRemovalPlan(projectId: String, artifactId: String, targetTool: ToolType): RuleSyncPlan {
+    fun buildRemovalPlan(
+        projectId: String,
+        artifactId: String,
+        targetTool: ToolType,
+        agentsDraft: RuleProjectAgentsEditDraft? = null,
+    ): RuleSyncPlan {
+        require(agentsDraft == null || (
+            targetTool == ToolType.CODEX &&
+                agentsDraft.projectId == projectId &&
+                agentsDraft.artifactId == artifactId
+            )) { "AGENTS.md 草稿与待移除的 Codex Rule 不匹配" }
         val context = subscriptionRepository.loadPlanningContexts(projectId)
             .singleOrNull {
                 it.artifactType == ArtifactType.RULE &&
                     it.subscription.artifactId == artifactId &&
                     it.subscription.targetTool == targetTool
             } ?: error("找不到待移除的启用 Rule 订阅")
-        val operation = buildRemovalOperation(context)
+        val operation = buildRemovalOperation(context, agentsDraft)
         return RuleSyncPlan(
             projectId = projectId,
             projectName = context.projectName,
@@ -355,9 +374,9 @@ class RuleSyncPlanningService(
             val originalAgents = if (Files.isRegularFile(agentsPath)) Files.readAllBytes(agentsPath) else byteArrayOf()
             val currentAgentsHash = originalAgents.takeIf { Files.isRegularFile(agentsPath) }?.let(::sha256)
             var desiredAgentsText = originalAgents.toString(StandardCharsets.UTF_8)
-            val manifestPath = manifestCodec.path(projectRoot)
-            val manifest = manifestCodec.read(projectRoot)
-            val currentManifestHash = if (Files.isRegularFile(manifestPath)) fileHasher.hashFile(manifestPath) else null
+            val manifestSnapshot = readManifestForPlanning(contexts.first())
+            val manifest = manifestSnapshot.manifest
+            val currentManifestHash = manifestSnapshot.currentHash
             val container = manifest.containers.firstOrNull {
                 it.relativePath.equals(CODEX_AGENTS_RELATIVE_PATH, ignoreCase = true)
             }
@@ -367,6 +386,7 @@ class RuleSyncPlanningService(
             val replacedIds = contexts.mapTo(hashSetOf()) { it.subscription.artifactId }
             val desiredEntries = container?.rules.orEmpty().filterNot { it.artifactId in replacedIds }.toMutableList()
             val extraWarnings = mutableMapOf<String, String>()
+            val appendApprovalSubscriptionIds = linkedSetOf<String>()
             contexts.forEach { context ->
                 val document = documents.getValue(context)
                 val operation = base.first { it.subscriptionId == context.subscription.id }
@@ -378,6 +398,9 @@ class RuleSyncPlanningService(
                 val mutation = agentsEntryCodec.planMutation(desiredAgentsText, previous, desiredEntry)
                 desiredAgentsText = mutation.desiredText
                 mutation.warning?.let { extraWarnings[context.subscription.id] = it }
+                if (mutation.type == RuleAgentsMutationType.APPEND_AFTER_MANUAL) {
+                    appendApprovalSubscriptionIds += context.subscription.id
+                }
                 desiredEntries += RuleManifestEntry(
                     artifactId = context.subscription.artifactId,
                     subscriptionId = context.subscription.id,
@@ -414,7 +437,10 @@ class RuleSyncPlanningService(
                     manifestHash = currentManifestHash,
                     desiredManifestHash = encodedManifest.contentHash,
                     auxiliaryContainerDiff = agentsDiff,
+                    // 单条基础计划已经携带 manifest 重建说明；共享合并阶段只追加该条入口自己的警告，
+                    // 避免同一卡片重复展示完全相同的高风险提示。
                     warnings = operation.warnings + listOfNotNull(extraWarnings[operation.subscriptionId]),
+                    auxiliaryAppendApprovalRequired = operation.subscriptionId in appendApprovalSubscriptionIds,
                 )
             }
         }.getOrElse { error ->
@@ -470,9 +496,10 @@ class RuleSyncPlanningService(
             val agentsText = agentsBytes.toString(StandardCharsets.UTF_8)
             val desiredEntry = agentsEntry(document, context.artifactName, relativePath)
 
-            val manifestPath = manifestCodec.path(context.projectRoot)
-            val manifest = manifestCodec.read(context.projectRoot)
-            val manifestHash = if (Files.isRegularFile(manifestPath)) fileHasher.hashFile(manifestPath) else null
+            val manifestSnapshot = readManifestForPlanning(context)
+            val manifestPath = manifestSnapshot.path
+            val manifest = manifestSnapshot.manifest
+            val manifestHash = manifestSnapshot.currentHash
             val container = manifest.containers.firstOrNull {
                 it.relativePath.equals(CODEX_AGENTS_RELATIVE_PATH, ignoreCase = true)
             }
@@ -508,10 +535,12 @@ class RuleSyncPlanningService(
             val encodedManifest = manifestCodec.encode(desiredManifest)
             val localProjectAllowed = (document.overlay as? RuleToolOverlay.Claude)?.localOnly != true ||
                 activeSourceProjectId(context.subscription.artifactId, context.activeVersionId) == context.subscription.projectId
-            val decision = if (!compatibility.allowed || !localProjectAllowed) {
-                RuleDecision(SyncOperationType.CONFLICT, SyncState.CONFLICT)
-            } else {
-                decide(context.centralHash, rendered.contentHash, targetHash, context.baseline)
+            val decision = when {
+                !compatibility.allowed || !localProjectAllowed ->
+                    RuleDecision(SyncOperationType.CONFLICT, SyncState.CONFLICT)
+                manifestSnapshot.rebuildRequired ->
+                    RuleDecision(SyncOperationType.CONFLICT, SyncState.UNMANAGED)
+                else -> decide(context.centralHash, rendered.contentHash, targetHash, context.baseline)
             }
             RuleSyncPlanOperation(
                 subscriptionId = context.subscription.id,
@@ -540,7 +569,10 @@ class RuleSyncPlanningService(
                         add("Rule manifest 已丢失；当前 Guidance Hash 与最后成功基线一致，将安全重建清单。")
                     }
                     agentsMutation.warning?.let(::add)
-                    if (decision.state == SyncState.UNMANAGED) add("Guidance 文件已存在但没有可信同步基线；执行本次计划将默认接管。")
+                    manifestSnapshot.rebuildWarning?.let(::add)
+                    if (decision.state == SyncState.UNMANAGED && !manifestSnapshot.rebuildRequired) {
+                        add("Guidance 文件已存在但没有可信同步基线；执行本次计划将默认接管。")
+                    }
                     if (decision.state == SyncState.LOCAL_MODIFIED) add("项目 Guidance 相对同步基线已被修改。")
                     if (decision.state == SyncState.CONFLICT) add("中央与项目 Guidance 存在冲突，禁止自动覆盖。")
                     add("Codex 正文写入独立 Guidance；AGENTS.md 仅维护辅助引用，人工入口不参与同步状态判断。")
@@ -550,8 +582,11 @@ class RuleSyncPlanningService(
                 desiredContainerHash = desiredAgentsHash,
                 manifestHash = manifestHash,
                 desiredManifestHash = encodedManifest.contentHash,
+                manifestPath = manifestPath,
                 executionSupported = compatibility.allowed && localProjectAllowed,
                 contentDiff = contentDiffService.compare(targetBytes, rendered.bytes),
+                auxiliaryAppendApprovalRequired =
+                    agentsMutation.type == RuleAgentsMutationType.APPEND_AFTER_MANUAL,
             )
         }.getOrElse { error ->
             RuleSyncPlanOperation(
@@ -625,9 +660,9 @@ class RuleSyncPlanningService(
             val targetExists = Files.isRegularFile(targetPath)
             val original = if (targetExists) Files.readAllBytes(targetPath) else byteArrayOf()
             val parsed = managedBlockCodec.parse(original)
-            val manifestPath = manifestCodec.path(first.projectRoot)
-            val manifest = manifestCodec.read(first.projectRoot)
-            val manifestHash = if (Files.isRegularFile(manifestPath)) fileHasher.hashFile(manifestPath) else null
+            val manifestSnapshot = readManifestForPlanning(first)
+            val manifest = manifestSnapshot.manifest
+            val manifestHash = manifestSnapshot.currentHash
             val relativePath = first.subscription.targetRelativePath.replace('\\', '/')
             val manifestContainer = manifest.containers.firstOrNull { it.relativePath.equals(relativePath, ignoreCase = true) }
             val documents = contexts.associateWith(::loadCentralDocument)
@@ -686,6 +721,7 @@ class RuleSyncPlanningService(
                     activeSourceProjectId(artifactId, context.activeVersionId) == context.subscription.projectId
                 val decision = when {
                     !assessment.allowed || !localProjectAllowed -> RuleDecision(SyncOperationType.CONFLICT, SyncState.CONFLICT)
+                    manifestSnapshot.rebuildRequired -> RuleDecision(SyncOperationType.CONFLICT, SyncState.UNMANAGED)
                     currentBlockHash == null -> RuleDecision(SyncOperationType.CREATE, SyncState.MISSING)
                     !trustedManifest -> RuleDecision(SyncOperationType.CONFLICT, SyncState.UNMANAGED)
                     else -> decide(context.centralHash, desiredBlockHash, currentBlockHash, baseline)
@@ -708,7 +744,10 @@ class RuleSyncPlanningService(
                     warnings = buildList {
                         addAll(assessment.warnings)
                         if (!localProjectAllowed) add("CLAUDE.local.md 只允许同步回首次导入的来源项目。")
-                        if (decision.state == SyncState.UNMANAGED) add("目标区块没有可信 manifest/基线；执行本次计划将默认接管。")
+                        manifestSnapshot.rebuildWarning?.let(::add)
+                        if (decision.state == SyncState.UNMANAGED && !manifestSnapshot.rebuildRequired) {
+                            add("目标区块没有可信 manifest/基线；执行本次计划将默认接管。")
+                        }
                         if (decision.state == SyncState.LOCAL_MODIFIED) add("项目受管区块相对同步基线已被修改。")
                         if (decision.state == SyncState.CONFLICT) add("中央与项目区块存在冲突，禁止自动覆盖。")
                         add("Codex/Claude 入口文件仅替换本 Rule 的受管区块，区块外项目内容保持不变。")
@@ -718,6 +757,7 @@ class RuleSyncPlanningService(
                     desiredContainerHash = merged.contentHash,
                     manifestHash = manifestHash,
                     desiredManifestHash = encodedManifest.contentHash,
+                    manifestPath = manifestSnapshot.path,
                     executionSupported = true,
                     contentDiff = contentDiffService.compare(
                         parsed.blocks[artifactId]?.body?.toByteArray(StandardCharsets.UTF_8),
@@ -754,8 +794,59 @@ class RuleSyncPlanningService(
         }
     }
 
+    /**
+     * 读取规划所需的项目 Rule manifest，并把唯一可恢复的“schema 版本不兼容”降级为显式重建候选。
+     *
+     * 版本不兼容时保留旧文件实时 Hash，执行器会在真正写入前再次规划并比较该 Hash；随后现有 Bundle
+     * writer 会先持久化备份再原子替换。其它解析错误继续抛出并形成硬冲突，因为路径、Hash 或结构损坏
+     * 不能仅凭一次同步确认推断为安全的格式升级。
+     *
+     * @param context 带稳定项目 ID 与权威项目根的订阅规划上下文。
+     * @return 当前可用于合并的清单、旧文件 Hash，以及是否需要用户确认重建。
+     */
+    private fun readManifestForPlanning(context: SubscriptionPlanningContext): RuleManifestPlanningSnapshot {
+        val path = manifestCodec.path(context.subscription.projectId, context.projectRoot)
+        val currentHash = if (Files.isRegularFile(path)) fileHasher.hashFile(path) else null
+        return try {
+            RuleManifestPlanningSnapshot(
+                path,
+                manifestCodec.read(context.subscription.projectId, context.projectRoot),
+                currentHash,
+            )
+        } catch (error: UnsupportedRuleManifestVersionException) {
+            RuleManifestPlanningSnapshot(
+                path = path,
+                manifest = RuleProjectManifest.EMPTY,
+                currentHash = currentHash,
+                rebuildRequired = true,
+                rebuildWarning = "Rule manifest 为不兼容的 schema v${error.actualVersion}；确认同步后将先备份旧文件，" +
+                    "再根据本次有效 Rule 订阅重建为 v${error.supportedVersion}。旧版本中的未知字段和未登记条目不会保留。",
+            )
+        }
+    }
+
+    /**
+     * 一次项目 manifest 读取的不可变规划快照。
+     *
+     * @property path 固定 manifest 绝对路径。
+     * @property manifest 可参与本次确定性合并的清单；版本不兼容时为空清单。
+     * @property currentHash 规划时旧文件 Hash；不存在时为 null，执行前用于防止并发覆盖。
+     * @property rebuildRequired 是否必须通过 UNMANAGED 精确授权才能替换旧 schema。
+     * @property rebuildWarning 展示给用户的重建范围与数据丢弃风险；普通清单为空。
+     */
+    private data class RuleManifestPlanningSnapshot(
+        val path: Path,
+        val manifest: RuleProjectManifest,
+        val currentHash: String?,
+        val rebuildRequired: Boolean = false,
+        val rebuildWarning: String? = null,
+    )
+
     /** 生成单条受管 Rule 的区块删除及 manifest 清理快照，不修改任何文件。 */
-    private fun buildRemovalOperation(context: SubscriptionPlanningContext): RuleSyncPlanOperation {
+    private fun buildRemovalOperation(
+        context: SubscriptionPlanningContext,
+        agentsDraft: RuleProjectAgentsEditDraft? = null,
+    ): RuleSyncPlanOperation {
         val targetPath = RuleTargetPathPolicy.resolveInsideProject(
             context.projectRoot,
             context.subscription.targetRelativePath,
@@ -763,11 +854,17 @@ class RuleSyncPlanningService(
         val document = runCatching { loadCentralDocument(context) }.getOrElse { error ->
             return blockedRemovalOperation(context, targetPath, "无法读取中央 Rule：${error.message ?: "未知错误"}")
         }
+        if (isReferencedGuidanceContext(context, document)) {
+            return buildReferencedGuidanceRemovalOperation(context, document, agentsDraft)
+        }
+        if (context.subscription.targetTool != ToolType.CODEX) {
+            return buildIndependentFileRemovalOperation(context, document, targetPath)
+        }
         if (!isManagedBlockContext(context, document)) {
             return blockedRemovalOperation(
                 context,
                 targetPath,
-                "当前只支持从项目移除 Codex/Claude 受管区块；独立文件请先仅取消订阅。",
+                "旧式 Codex 整文件 Rule 不支持直接移除，请先完成协议迁移或仅取消订阅。",
             )
         }
         return runCatching {
@@ -780,8 +877,8 @@ class RuleSyncPlanningService(
             val artifactId = context.subscription.artifactId
             val currentBlockHash = parsed.blocks[artifactId]?.bodyHash
             val baseline = context.baseline
-            val manifestPath = manifestCodec.path(context.projectRoot)
-            val manifest = manifestCodec.read(context.projectRoot)
+            val manifestPath = manifestCodec.path(context.subscription.projectId, context.projectRoot)
+            val manifest = manifestCodec.read(context.subscription.projectId, context.projectRoot)
             val manifestHash = if (Files.isRegularFile(manifestPath)) fileHasher.hashFile(manifestPath) else null
             val relativePath = context.subscription.targetRelativePath.replace('\\', '/')
             val container = manifest.containers.firstOrNull { it.relativePath.equals(relativePath, ignoreCase = true) }
@@ -843,6 +940,7 @@ class RuleSyncPlanningService(
                 desiredContainerHash = removed.contentHash,
                 manifestHash = manifestHash,
                 desiredManifestHash = encodedManifest.contentHash,
+                manifestPath = manifestPath,
                 executionSupported = targetExists && trustedDeployment && !localBlockModified && assessment.allowed,
                 contentDiff = contentDiffService.compare(
                     parsed.blocks[artifactId]?.body?.toByteArray(StandardCharsets.UTF_8),
@@ -851,6 +949,207 @@ class RuleSyncPlanningService(
             )
         }.getOrElse { error ->
             blockedRemovalOperation(context, targetPath, "无法生成 Rule 删除计划：${error.message ?: "未知错误"}")
+        }
+    }
+
+    /**
+     * 为 Cursor/Claude 独立 Rule 文件生成安全删除计划。
+     *
+     * 只有实时文件 Hash 仍等于当前订阅最后成功基线时才允许删除；目标已缺失但基线存在时允许幂等清理
+     * 订阅。没有基线或现场被修改时只返回阻断预览，绝不把路径相同误当作应用所有权。
+     */
+    private fun buildIndependentFileRemovalOperation(
+        context: SubscriptionPlanningContext,
+        document: RuleDocument,
+        targetPath: Path,
+    ): RuleSyncPlanOperation = runCatching {
+        check(!Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS) || Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+            "Rule 目标存在但不是普通文件：$targetPath"
+        }
+        val compatibility = compatibilityService.assess(document, context.subscription.targetTool)
+        val targetBytes = if (Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS)) Files.readAllBytes(targetPath) else null
+        val targetHash = targetBytes?.let(::sha256)
+        val baseline = context.baseline
+        val trustedDeployment = baseline != null && (targetHash == null || targetHash == baseline.targetHash)
+        val state = when {
+            baseline == null -> SyncState.UNMANAGED
+            targetHash == null -> SyncState.MISSING
+            targetHash != baseline.targetHash -> SyncState.LOCAL_MODIFIED
+            else -> SyncState.IN_SYNC
+        }
+        RuleSyncPlanOperation(
+            subscriptionId = context.subscription.id,
+            artifactId = context.subscription.artifactId,
+            artifactName = context.artifactName,
+            targetTool = context.subscription.targetTool,
+            targetPath = targetPath,
+            activeVersionId = context.activeVersionId,
+            operationType = SyncOperationType.DELETE,
+            state = state,
+            centralHash = context.centralHash,
+            desiredTargetHash = REMOVED_TARGET_HASH,
+            targetHash = targetHash,
+            baselineCentralHash = baseline?.centralHash,
+            baselineTargetHash = baseline?.targetHash,
+            compatibility = compatibility,
+            warnings = buildList {
+                addAll(compatibility.warnings)
+                add("将只移除 ${context.artifactName} 的独立 Rule 文件并取消当前订阅。")
+                if (baseline == null) add("当前订阅没有成功同步基线，无法证明目标文件由应用部署。")
+                if (targetHash != null && baseline != null && targetHash != baseline.targetHash) {
+                    add("项目 Rule 文件相对同步基线已被修改，禁止直接删除。")
+                }
+                if (targetHash == null && baseline != null) add("目标 Rule 文件已不存在，本次只取消订阅。")
+            },
+            managementMode = RuleTargetManagementMode.INDEPENDENT_FILE,
+            containerHash = targetHash,
+            desiredContainerHash = null,
+            executionSupported = trustedDeployment && compatibility.allowed,
+            contentDiff = contentDiffService.compare(targetBytes, null),
+        )
+    }.getOrElse { error ->
+        blockedRemovalOperation(
+            context,
+            targetPath,
+            "无法生成独立 Rule 删除计划：${error.message ?: "未知错误"}",
+            RuleTargetManagementMode.INDEPENDENT_FILE,
+        )
+    }
+
+    /**
+     * 为 Codex Guidance、`AGENTS.md` 辅助入口与项目 manifest 生成同一补偿事务的删除快照。
+     * manifest 与同步基线必须共同证明 Guidance 所有权；人工改写的 AGENTS 引用不会被模糊删除。
+     */
+    private fun buildReferencedGuidanceRemovalOperation(
+        context: SubscriptionPlanningContext,
+        document: RuleDocument,
+        agentsDraft: RuleProjectAgentsEditDraft? = null,
+    ): RuleSyncPlanOperation {
+        val relativePath = if (context.subscription.targetRelativePath.equals(
+                CODEX_AGENTS_RELATIVE_PATH,
+                ignoreCase = true,
+            )
+        ) {
+            referencedGuidanceRelativePath(context)
+                ?: return blockedRemovalOperation(
+                    context,
+                    RuleTargetPathPolicy.resolveInsideProject(context.projectRoot, CODEX_AGENTS_RELATIVE_PATH),
+                    "旧订阅缺少可证明的真实 Guidance 路径，禁止猜测删除。",
+                    RuleTargetManagementMode.REFERENCED_GUIDANCE,
+                )
+        } else {
+            context.subscription.targetRelativePath.replace('\\', '/')
+        }
+        val targetPath = RuleTargetPathPolicy.resolveInsideProject(context.projectRoot, relativePath)
+        return runCatching {
+            check(!Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS) || Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                "Codex Guidance 目标存在但不是普通文件：$targetPath"
+            }
+            val agentsPath = RuleTargetPathPolicy.resolveInsideProject(context.projectRoot, CODEX_AGENTS_RELATIVE_PATH)
+            check(!Files.exists(agentsPath, LinkOption.NOFOLLOW_LINKS) || Files.isRegularFile(agentsPath, LinkOption.NOFOLLOW_LINKS)) {
+                "Codex AGENTS.md 存在但不是普通文件：$agentsPath"
+            }
+            val compatibility = compatibilityService.assess(document, ToolType.CODEX)
+            val targetBytes = if (Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS)) Files.readAllBytes(targetPath) else null
+            val targetHash = targetBytes?.let(::sha256)
+            val agentsBytes = if (Files.isRegularFile(agentsPath, LinkOption.NOFOLLOW_LINKS)) Files.readAllBytes(agentsPath) else byteArrayOf()
+            val agentsHash = agentsBytes.takeIf { Files.isRegularFile(agentsPath, LinkOption.NOFOLLOW_LINKS) }?.let(::sha256)
+            val draftBytes = agentsDraft?.let { draft ->
+                check(draft.agentsPath.toAbsolutePath().normalize() == agentsPath) {
+                    "AGENTS.md 草稿路径与当前项目不一致"
+                }
+                check(draft.expectedHash == agentsHash) {
+                    "AGENTS.md 在暂存前后已被其它程序修改，请重新打开后合并。"
+                }
+                val encoded = draft.content.toByteArray(StandardCharsets.UTF_8)
+                check('\u0000' !in draft.content && encoded.size <= MAX_EDITABLE_AGENTS_BYTES) {
+                    "AGENTS.md 草稿不是允许暂存的文本"
+                }
+                check(sha256(encoded) == draft.contentHash) { "AGENTS.md 草稿内容身份无效" }
+                encoded
+            }
+            // 有草稿时在内存版本上推演引用删除；当前容器 Hash 仍绑定磁盘文件，供最终事务防并发覆盖。
+            val agentsPlanningBytes = draftBytes ?: agentsBytes
+            val manifestPath = manifestCodec.path(context.subscription.projectId, context.projectRoot)
+            val manifest = manifestCodec.read(context.subscription.projectId, context.projectRoot)
+            val manifestHash = if (Files.isRegularFile(manifestPath, LinkOption.NOFOLLOW_LINKS)) fileHasher.hashFile(manifestPath) else null
+            val container = manifest.containers.firstOrNull {
+                it.relativePath.equals(CODEX_AGENTS_RELATIVE_PATH, ignoreCase = true)
+            }
+            val entry = container?.rules?.firstOrNull { it.artifactId == context.subscription.artifactId }
+            val baseline = context.baseline
+            val trustedManifest = baseline != null && container?.tool == ToolType.CODEX &&
+                entry?.subscriptionId == context.subscription.id &&
+                entry.artifactVersionId == baseline.artifactVersionId &&
+                entry.centralHash == baseline.centralHash &&
+                entry.targetFileHash == baseline.targetHash &&
+                entry.targetRelativePath?.equals(relativePath, ignoreCase = true) == true
+            val targetUnmodified = targetHash == null || targetHash == baseline?.targetHash
+            val previousEntry = entry?.let { previousAgentsEntry(context, it, relativePath) }
+            val agentsMutation = previousEntry?.let {
+                agentsEntryCodec.planRemoval(agentsPlanningBytes.toString(StandardCharsets.UTF_8), it)
+            }
+            val agentsRemovalSafe = agentsMutation?.type != com.ttxp.aisync.infrastructure.RuleAgentsMutationType.PRESERVE_MANUAL
+            val desiredAgentsBytes = agentsMutation?.desiredText?.toByteArray(StandardCharsets.UTF_8) ?: agentsBytes
+            val desiredAgentsHash = desiredAgentsBytes.takeIf { Files.isRegularFile(agentsPath, LinkOption.NOFOLLOW_LINKS) }?.let(::sha256)
+            val remainingRules = container?.rules.orEmpty().filterNot { it.artifactId == context.subscription.artifactId }
+            val desiredContainers = manifest.containers.flatMap { existing ->
+                if (!existing.relativePath.equals(CODEX_AGENTS_RELATIVE_PATH, ignoreCase = true)) listOf(existing)
+                else if (remainingRules.isEmpty()) emptyList()
+                else listOf(existing.copy(rules = remainingRules))
+            }
+            val encodedManifest = manifestCodec.encode(RuleProjectManifest(desiredContainers))
+            val state = when {
+                !trustedManifest -> SyncState.UNMANAGED
+                !targetUnmodified -> SyncState.LOCAL_MODIFIED
+                targetHash == null -> SyncState.MISSING
+                else -> SyncState.IN_SYNC
+            }
+            RuleSyncPlanOperation(
+                subscriptionId = context.subscription.id,
+                artifactId = context.subscription.artifactId,
+                artifactName = context.artifactName,
+                targetTool = ToolType.CODEX,
+                targetPath = targetPath,
+                activeVersionId = context.activeVersionId,
+                operationType = SyncOperationType.DELETE,
+                state = state,
+                centralHash = context.centralHash,
+                desiredTargetHash = REMOVED_TARGET_HASH,
+                targetHash = targetHash,
+                baselineCentralHash = baseline?.centralHash,
+                baselineTargetHash = baseline?.targetHash,
+                compatibility = compatibility,
+                warnings = buildList {
+                    addAll(compatibility.warnings)
+                    add("将原子移除 Codex Guidance，并清理能够精确证明的 AGENTS 引用和 manifest 条目。")
+                    if (!trustedManifest) add("manifest 或同步基线无法证明该 Guidance 由当前订阅部署，禁止删除。")
+                    if (!targetUnmodified) add("项目 Guidance 相对同步基线已被修改，禁止直接删除。")
+                    if (previousEntry == null) add("无法从历史 Revision 还原 AGENTS 入口身份，禁止猜测删除。")
+                    agentsMutation?.warning?.let(::add)
+                    if (agentsDraft != null) add("已使用内存中的 AGENTS.md 草稿重新检查；确认移除前项目文件尚未修改。")
+                },
+                managementMode = RuleTargetManagementMode.REFERENCED_GUIDANCE,
+                containerHash = agentsHash,
+                desiredContainerHash = desiredAgentsHash,
+                manifestHash = manifestHash,
+                desiredManifestHash = encodedManifest.contentHash,
+                manifestPath = manifestPath,
+                executionSupported = trustedManifest && targetUnmodified && previousEntry != null &&
+                    agentsRemovalSafe && compatibility.allowed,
+                contentDiff = contentDiffService.compare(targetBytes, null),
+                auxiliaryContainerDiff = contentDiffService.compare(
+                    agentsBytes.takeIf { Files.isRegularFile(agentsPath, LinkOption.NOFOLLOW_LINKS) },
+                    desiredAgentsBytes.takeIf { Files.isRegularFile(agentsPath, LinkOption.NOFOLLOW_LINKS) },
+                ),
+            )
+        }.getOrElse { error ->
+            blockedRemovalOperation(
+                context,
+                targetPath,
+                "无法生成 Codex Guidance 删除计划：${error.message ?: "未知错误"}",
+                RuleTargetManagementMode.REFERENCED_GUIDANCE,
+            )
         }
     }
 
@@ -876,8 +1175,8 @@ class RuleSyncPlanningService(
             val currentContainerHash = fileHasher.hashFile(targetPath)
             val baseline = context.baseline
             val targetUnmodified = baseline != null && currentContainerHash == baseline.targetHash
-            val manifestPath = manifestCodec.path(context.projectRoot)
-            val manifest = manifestCodec.read(context.projectRoot)
+            val manifestPath = manifestCodec.path(context.subscription.projectId, context.projectRoot)
+            val manifest = manifestCodec.read(context.subscription.projectId, context.projectRoot)
             val manifestHash = if (Files.isRegularFile(manifestPath)) fileHasher.hashFile(manifestPath) else null
             val relativePath = context.subscription.targetRelativePath.replace('\\', '/')
             val existingContainer = manifest.containers.firstOrNull { it.relativePath.equals(relativePath, ignoreCase = true) }
@@ -931,6 +1230,7 @@ class RuleSyncPlanningService(
                 desiredContainerHash = merged.contentHash,
                 manifestHash = manifestHash,
                 desiredManifestHash = encodedManifest.contentHash,
+                manifestPath = manifestPath,
                 executionSupported = targetUnmodified && noManagedProtocol && assessment.allowed,
                 // 旧协议没有可比较的受管区块，因此左侧展示旧整文件，右侧展示迁移后唯一受管正文，
                 // 让用户在确认迁移前能看到实际替换内容，而不是只看到两个 Hash。
@@ -978,6 +1278,7 @@ class RuleSyncPlanningService(
         context: SubscriptionPlanningContext,
         targetPath: java.nio.file.Path,
         message: String,
+        managementMode: RuleTargetManagementMode = RuleTargetManagementMode.MANAGED_BLOCK,
     ): RuleSyncPlanOperation = RuleSyncPlanOperation(
         subscriptionId = context.subscription.id,
         artifactId = context.subscription.artifactId,
@@ -994,7 +1295,7 @@ class RuleSyncPlanningService(
         baselineTargetHash = context.baseline?.targetHash,
         compatibility = RuleCompatibilityAssessment(false, emptyList()),
         warnings = listOf(message),
-        managementMode = RuleTargetManagementMode.MANAGED_BLOCK,
+        managementMode = managementMode,
         containerHash = null,
         desiredContainerHash = null,
         manifestHash = null,
@@ -1183,7 +1484,7 @@ class RuleSyncPlanningService(
      */
     private fun referencedGuidanceRelativePath(context: SubscriptionPlanningContext): String? {
         val manifestPath = runCatching {
-            manifestCodec.read(context.projectRoot).containers.asSequence()
+            manifestCodec.read(context.subscription.projectId, context.projectRoot).containers.asSequence()
                 .flatMap { it.rules.asSequence() }
                 .firstOrNull { entry ->
                     entry.subscriptionId == context.subscription.id &&
@@ -1235,6 +1536,12 @@ class RuleSyncPlanningService(
         /** Codex 项目 Guidance 的固定辅助入口；正文绝不直接以整文件方式覆盖该路径。 */
         private const val CODEX_AGENTS_RELATIVE_PATH: String = "AGENTS.md"
 
+        /** 删除计划以空串表示“安装后目标不存在”；SHA-256 永远不会与该哨兵值冲突。 */
+        private const val REMOVED_TARGET_HASH: String = ""
+
+        /** 与受控编辑器一致的完整 UTF-8 `AGENTS.md` 草稿上限，单位为字节。 */
+        private const val MAX_EDITABLE_AGENTS_BYTES: Int = 512 * 1024
+
         /** 使用默认用户数据库创建 Rule 规划服务；构造过程不会写项目。 */
         fun createDefault(): RuleSyncPlanningService {
             val database = SqliteDatabase(AppPaths.databasePath())
@@ -1242,6 +1549,7 @@ class RuleSyncPlanningService(
                 projectRepository = SqliteProjectRepository(database),
                 centralArtifactRepository = SqliteCentralArtifactRepository(database),
                 subscriptionRepository = SqliteSyncSubscriptionRepository(database),
+                manifestCodec = RuleProjectManifestCodec(stateRoot = AppPaths.projectRuleStateDirectory()),
             )
         }
     }

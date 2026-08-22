@@ -143,4 +143,57 @@ class RuleAgentsEntryCodecTest {
         assertTrue(restoredEntry.desiredText.startsWith("# 项目\n\n保留人工说明。\n"))
         assertTrue(restoredEntry.desiredText.contains(desired.markdown))
     }
+
+    /**
+     * 验证目标：历史入口只剩标题和简介时仍能识别缺失的 REQUIRED 提示与 ref。
+     * 场景：manifest 身份未变，文件末尾没有换行，且现场标题层级与中央期望不同。
+     * 预期：生成可执行修复，保留现场标题层级，并补齐提示和引用而不复制入口。
+     */
+    @Test
+    fun `restores required suffix from unique title and summary at end of file`() {
+        val desired = codec.encode(
+            title = "java-dev-standards",
+            summary = "Java 代码开发规范。在编写、修改、重构或审查 Java 代码（*.java）时使用此规则",
+            referencePath = ".codex/guidance/java-dev-standards.md",
+            applicationScope = RuleApplicationScope.REQUIRED,
+            headingLevel = RuleRoutingHeadingLevel.LEVEL_1,
+        )
+        val agentsText = "# 项目说明\r\n\r\n### ${desired.title}\r\n\r\n${desired.summary}"
+
+        val repaired = codec.planMutation(agentsText, desired, desired)
+
+        assertEquals(RuleAgentsMutationType.REPLACE, repaired.type)
+        assertTrue(repaired.desiredText.contains("### ${desired.title}\r\n"))
+        assertTrue(repaired.desiredText.contains("处理相关任务前，必须完整读取并遵守：\r\n"))
+        assertTrue(repaired.desiredText.contains("[${desired.referencePath}](${desired.referencePath})\r\n"))
+        assertEquals(1, repaired.desiredText.lineSequence().count { it == "### ${desired.title}" })
+    }
+
+    /**
+     * 验证目标：疑似受管入口被进一步人工改写且 ref 完全缺失时，不猜测覆盖人工片段。
+     * 场景：标题、简介和 REQUIRED 提示均追加文字，入口前还有人工行，文件末尾没有换行。
+     * 预期：生成需要逐卡授权的文件尾追加计划，完整保留原文并追加唯一标准入口。
+     */
+    @Test
+    fun `plans approved append after manually changed entry with missing reference`() {
+        val desired = codec.encode(
+            title = "java-dev-standards",
+            summary = "Java 代码开发规范。在编写、修改、重构或审查 Java 代码（*.java）时使用此规则",
+            referencePath = ".codex/guidance/java-dev-standards.md",
+            applicationScope = RuleApplicationScope.REQUIRED,
+        )
+        val manual = buildString {
+            append("# 项目说明\r\n\r\n测试\r\n")
+            append("### java-dev-standards测试\r\n\r\n")
+            append("${desired.summary} 测试\r\n\r\n")
+            append("处理相关任务前，必须完整读取并遵守：测试")
+        }
+
+        val planned = codec.planMutation(manual, desired, desired)
+
+        assertEquals(RuleAgentsMutationType.APPEND_AFTER_MANUAL, planned.type)
+        assertTrue(planned.desiredText.startsWith(manual))
+        assertTrue(planned.desiredText.contains("\r\n\r\n# ${desired.title}\r\n"))
+        assertEquals(2, Regex(Regex.escape(desired.referencePath)).findAll(planned.desiredText).count())
+    }
 }

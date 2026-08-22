@@ -22,11 +22,16 @@ import kotlin.math.roundToInt
  * `.cursor/skills`；用户可切换到 Cursor 同样支持的 `.agents/skills`，切换不自动移动既有文件。
  * @property codexRuleDirectory Codex 新建项目 Rule 的 Guidance 项目相对目录。默认
  * `.codex/guidance`；只影响设置生效后创建的目标，既有订阅继续使用其持久化路径，避免静默搬移。
+ * @property cursorUserRulePluginName Cursor 用户级 Rule 使用的本地插件目录名，同时也是 Cursor
+ * plugin manifest 的 `name`。父目录固定为 `~/.cursor/plugins/local`；修改后仅影响下次启动的新同步，
+ * 不迁移或删除旧插件目录。
  * @property proxyUrl 应用主动 HTTP 请求优先使用的代理地址；为空时依次尝试环境变量、系统代理和
  * 直连。只允许不含认证信息的 `http://host:port`，避免代理密码以明文进入启动设置文件。
  * @property textScalePercent 全局文字百分比；允许范围由 [TextScalePolicy] 统一约束，100% 对应
  * 调整前滑块 105% 的视觉大小。
  * @property colorPreset 应用主色预设；成功、警告、错误等语义色不随主色变化。
+ * @property ignoredApplicationUpdateVersion 用户明确忽略的远端正式版本；相同或更低版本仍可检查和
+ * 查看，但不再触发导航或设置标题感叹号。检测到更高版本时自动恢复提示。
  * @property lastOpenedPage 用户正常退出应用时最后打开的一级页面。持久化使用 [AppPage.route]，
  * 配置缺失或路由损坏时回退指南。
  * @property lastOpenedArtifactType 制品库最后打开的类型页签；即使退出时位于其它一级页面也保留，
@@ -39,13 +44,61 @@ data class ApplicationSettings(
     val codexSkillDirectory: CodexSkillDirectory = CodexSkillDirectory.DOT_CODEX,
     val cursorSkillDirectory: CursorSkillDirectory = CursorSkillDirectory.DOT_CURSOR,
     val codexRuleDirectory: String = CodexRuleDirectoryPolicy.DEFAULT_DIRECTORY,
+    val cursorUserRulePluginName: String = CursorUserRulePluginNamePolicy.DEFAULT_NAME,
     val proxyUrl: String? = null,
     val textScalePercent: Int = TextScalePolicy.DEFAULT_PERCENT,
     val colorPreset: AppColorPreset = AppColorPreset.PURPLE,
+    val ignoredApplicationUpdateVersion: ApplicationVersion? = null,
     val lastOpenedPage: AppPage = AppPage.GUIDE,
     val lastOpenedArtifactType: ArtifactType = ArtifactType.SKILL,
     val lastOpenedSyncCenterTab: SyncCenterTab = SyncCenterTab.DRAG_ORCHESTRATION,
 )
+
+/**
+ * Cursor 用户级 Rule 本地插件名称的规范化与安全约束。
+ *
+ * 设置只开放 `~/.cursor/plugins/local/<plugin-name>` 的末级名称，父目录仍由用户级 Rule 协议固定。
+ * 采用小写 ASCII 字母、数字和单个短横线组成的保守公共子集，可以同时安全用于目录名与 Cursor
+ * plugin manifest 身份，并从语法上排除路径穿越、盘符、空白和大小写碰撞。
+ */
+object CursorUserRulePluginNamePolicy {
+    /** 新安装与旧设置缺少该字段时沿用的应用专属插件名。 */
+    const val DEFAULT_NAME: String = "ai-sync-tool-user-rules"
+
+    /** 与中央制品安全名称保持同一数量级，避免制造不可读或接近平台路径上限的目录。 */
+    private const val MAX_LENGTH: Int = 64
+
+    /** 名称必须按单个短横线分词，禁止首尾短横线和连续短横线。 */
+    private val SAFE_NAME = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
+
+    /**
+     * 校验并返回稳定插件名。
+     *
+     * @param value 设置页或 Properties 中的原始名称；首尾空白会被移除，内部字符不自动改写。
+     * @return 可安全拼接到固定插件父目录并写入 manifest 的名称。
+     * @throws IllegalArgumentException 名称为空、过长或不符合安全字符约束时抛出。
+     */
+    fun normalize(value: String): String {
+        val normalized = value.trim()
+        require(normalized.isNotEmpty()) { "Cursor 用户级 Rule 插件名称不能为空。" }
+        require(normalized.length <= MAX_LENGTH) {
+            "Cursor 用户级 Rule 插件名称不能超过 $MAX_LENGTH 个字符。"
+        }
+        require(SAFE_NAME.matches(normalized)) {
+            "Cursor 用户级 Rule 插件名称只能使用小写字母、数字和单个短横线，且不能以短横线开头或结尾。"
+        }
+        return normalized
+    }
+
+    /**
+     * 从可能被人工修改的启动设置中读取安全值。
+     *
+     * @param value Properties 中的可空原始值。
+     * @return 合法名称；字段缺失或损坏时回退 [DEFAULT_NAME]，避免启动时访问越界路径。
+     */
+    fun normalizeOrDefault(value: String?): String =
+        value?.let { saved -> runCatching { normalize(saved) }.getOrNull() } ?: DEFAULT_NAME
+}
 
 /**
  * Codex Guidance 项目相对目录的规范化与安全约束。

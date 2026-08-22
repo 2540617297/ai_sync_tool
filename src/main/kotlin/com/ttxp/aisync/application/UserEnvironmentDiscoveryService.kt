@@ -1,12 +1,14 @@
 package com.ttxp.aisync.application
 
 import com.ttxp.aisync.domain.ArtifactType
+import com.ttxp.aisync.domain.CursorUserRulePluginNamePolicy
 import com.ttxp.aisync.domain.ScanIssue
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.domain.UserConfigurationArtifact
 import com.ttxp.aisync.domain.UserConfigurationLocation
 import com.ttxp.aisync.domain.UserConfigurationLocationState
 import com.ttxp.aisync.domain.UserEnvironmentScanResult
+import com.ttxp.aisync.infrastructure.AppPaths
 import com.ttxp.aisync.infrastructure.FileHasher
 import com.ttxp.aisync.infrastructure.LocalFolderOpener
 import com.ttxp.aisync.infrastructure.McpConfigurationParser
@@ -34,18 +36,25 @@ import kotlin.time.measureTimedValue
  * - 扫描结果只存在于运行期内存，不写 SQLite，也不参与项目同步基线。
  *
  * @param userHome 当前用户主目录；测试可注入临时目录，桌面应用默认读取 `user.home` 系统属性。
+ * @param cursorUserRulePluginName 当前启动设置选择的 Cursor 用户级 Rule 插件名；扫描只访问该插件，
+ * 不枚举固定父目录下的其它第三方插件或旧配置名称。
  * @param fileHasher Skill 目录与 Rule 文件的安全内容摘要计算器。
  * @param mcpConfigurationParser 将三种工具配置解析为已保护 SecretRef 的统一 Server 模型。
  * @param localFolderOpener 系统文件管理器启动器；只在用户点击“打开目录”时使用。
  */
 class UserEnvironmentDiscoveryService(
     userHome: Path = Path.of(requireNotNull(System.getProperty("user.home")) { "无法确定当前用户主目录。" }),
+    cursorUserRulePluginName: String = AppPaths.cursorUserRulePluginName(),
     private val fileHasher: FileHasher = FileHasher(),
     private val mcpConfigurationParser: McpConfigurationParser = McpConfigurationParser(),
     private val localFolderOpener: LocalFolderOpener = LocalFolderOpener(),
 ) {
     /** 构造时固定规范化主目录，避免运行期系统属性变化造成打开路径边界漂移。 */
     private val normalizedUserHome: Path = userHome.absolute().normalize()
+
+    /** 只读发现与同步规划共用同一安全插件身份，避免展示与实际目标分叉。 */
+    private val normalizedCursorUserRulePluginName =
+        CursorUserRulePluginNamePolicy.normalize(cursorUserRulePluginName)
 
     /**
      * 扫描所有受支持的用户级位置并返回不可变快照。
@@ -254,6 +263,15 @@ class UserEnvironmentDiscoveryService(
         scanActiveCodexGuidance(artifacts, locations, issues)
         scanRuleDirectory(
             tool = ToolType.CODEX,
+            root = normalizedUserHome.resolve(".codex/guidance"),
+            extension = MARKDOWN_EXTENSION,
+            description = "AI Sync Tool 等客户端维护的 Codex 模块化用户 Guidance；由用户 AGENTS 入口引用后生效。",
+            artifacts = artifacts,
+            locations = locations,
+            issues = issues,
+        )
+        scanRuleDirectory(
+            tool = ToolType.CODEX,
             root = normalizedUserHome.resolve(".codex/rules"),
             extension = CODEX_POLICY_EXTENSION,
             description = "Codex 命令执行策略；它不是项目 Guidance，但仍属于用户级 Rule 能力。",
@@ -270,6 +288,19 @@ class UserEnvironmentDiscoveryService(
             path = null,
             state = UserConfigurationLocationState.PRODUCT_SETTINGS_ONLY,
             description = "Cursor User Rules 位于 Customize 产品设置，当前没有可安全扫描的独立目录。",
+        )
+        // 本地插件是 Cursor 官方插件协议暴露的文件化规则入口，与云端 Customize User Rules 是两套
+        // 独立能力。这里只扫描设置选中的应用插件 rules 子目录，不枚举或认领其它插件或旧名称。
+        scanRuleDirectory(
+            tool = ToolType.CURSOR,
+            root = normalizedUserHome.resolve(
+                ".cursor/plugins/local/$normalizedCursorUserRulePluginName/rules",
+            ),
+            extension = CURSOR_RULE_EXTENSION,
+            description = "AI Sync Tool 管理的 Cursor 本地插件用户规则；不代表云端 Customize User Rules。",
+            artifacts = artifacts,
+            locations = locations,
+            issues = issues,
         )
 
         scanExactRule(
@@ -593,6 +624,9 @@ class UserEnvironmentDiscoveryService(
 
         /** Claude 命令与模块化规则使用的扩展名。 */
         const val MARKDOWN_EXTENSION = ".md"
+
+        /** Cursor 本地插件与项目 Rule 共同采用的 MDC 扩展名。 */
+        const val CURSOR_RULE_EXTENSION = ".mdc"
 
         /** Codex `~/.codex/rules` 命令执行策略扩展名。 */
         const val CODEX_POLICY_EXTENSION = ".rules"

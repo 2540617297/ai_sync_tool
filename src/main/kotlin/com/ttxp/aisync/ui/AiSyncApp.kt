@@ -77,6 +77,7 @@ import com.ttxp.aisync.domain.AppPage
 import com.ttxp.aisync.domain.SyncCenterTab
 import com.ttxp.aisync.domain.ApplicationSettings
 import com.ttxp.aisync.domain.ApplicationUpdateCheckResult
+import com.ttxp.aisync.domain.ApplicationVersion
 import com.ttxp.aisync.infrastructure.ApplicationSettingsStore
 import com.ttxp.aisync.ui.components.CompactWorkPage
 import com.ttxp.aisync.ui.projects.ProjectScanScreen
@@ -84,9 +85,10 @@ import com.ttxp.aisync.ui.artifacts.ArtifactLibraryScreen
 import com.ttxp.aisync.ui.artifacts.ArtifactLibraryNavigationRequest
 import com.ttxp.aisync.ui.operations.OperationLogScreen
 import com.ttxp.aisync.ui.guide.GuideScreen
+import com.ttxp.aisync.ui.guide.ChangelogDialog
 import com.ttxp.aisync.ui.settings.ApplicationSettingsScreen
 import com.ttxp.aisync.ui.update.ApplicationUpdateCheckGate
-import com.ttxp.aisync.ui.update.hasAvailableApplicationUpdate
+import com.ttxp.aisync.ui.update.shouldNotifyApplicationUpdate
 import com.ttxp.aisync.ui.syncv2.SyncCenterV2Screen
 import com.ttxp.aisync.ui.syncv2.SyncCenterV2Snapshot
 import com.ttxp.aisync.ui.syncv2.loadSyncCenterV2Snapshot
@@ -283,6 +285,9 @@ fun AiSyncApp(
         mutableStateOf<ApplicationUpdateCheckResult?>(null)
     }
     var isApplicationUpdateChecking by remember(applicationUpdateService) { mutableStateOf(false) }
+    var isIgnoringApplicationUpdate by remember(applicationUpdateService) { mutableStateOf(false) }
+    var applicationUpdateIgnoreError by remember(applicationUpdateService) { mutableStateOf<String?>(null) }
+    var applicationUpdateDialogVisible by remember(applicationUpdateService) { mutableStateOf(false) }
 
     /**
      * 请求一次会话级更新检查。
@@ -304,6 +309,41 @@ fun AiSyncApp(
                 isApplicationUpdateChecking = false
             }
         }
+    }
+
+    /**
+     * 持久化用户明确忽略的远端版本。
+     *
+     * 执行前重新核对当前检查结果，避免用户点击后结果已经切换却忽略错误版本。保存时先读取最新完整
+     * 设置并只替换忽略字段，防止携带根组件旧快照覆盖刚保存的代理、外观或目录配置。失败时保留提示
+     * 和按钮，并把受限错误交给设置区块展示；本操作不修改 Release 数据或下载安装文件。
+     */
+    fun ignoreApplicationUpdate(version: ApplicationVersion) {
+        val available = applicationUpdateResult as? ApplicationUpdateCheckResult.UpdateAvailable ?: return
+        if (available.release.version != version || isIgnoringApplicationUpdate) return
+        isIgnoringApplicationUpdate = true
+        applicationUpdateIgnoreError = null
+        applicationUpdateScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val latestSettings = applicationSettingsService.load()
+                    applicationSettingsService.save(
+                        latestSettings.copy(ignoredApplicationUpdateVersion = version),
+                    ).settings
+                }
+            }.onSuccess { savedSettings ->
+                onApplicationSettingsChanged(savedSettings)
+            }.onFailure { error ->
+                applicationUpdateIgnoreError = error.message?.take(300) ?: "忽略版本保存失败。"
+            }
+            isIgnoringApplicationUpdate = false
+        }
+    }
+
+    /** 打开全局共享的更新日志弹窗；指南和两处感叹号都使用这一入口。 */
+    fun showApplicationUpdateDialog() {
+        applicationUpdateIgnoreError = null
+        applicationUpdateDialogVisible = true
     }
 
     // 每次进入主窗口只触发一次后台检查。独立协程不会等待或修改项目/制品统一刷新状态。
@@ -368,7 +408,11 @@ fun AiSyncApp(
         ) {
             Sidebar(
                 selectedPage = selectedPage,
-                hasUpdateAvailable = hasAvailableApplicationUpdate(applicationUpdateResult),
+                hasUpdateAvailable = shouldNotifyApplicationUpdate(
+                    result = applicationUpdateResult,
+                    ignoredVersion = applicationSettings.ignoredApplicationUpdateVersion,
+                ),
+                onUpdateIndicatorClicked = ::showApplicationUpdateDialog,
                 onPageSelected = ::navigateTo,
             )
 
@@ -399,12 +443,7 @@ fun AiSyncApp(
                 ) { retainedPage ->
                     when (retainedPage) {
                         AppPage.GUIDE -> CompactWorkPage {
-                            GuideScreen(
-                                updateService = applicationUpdateService,
-                                updateResult = applicationUpdateResult,
-                                isUpdateChecking = isApplicationUpdateChecking,
-                                onUpdateCheckRequested = ::requestApplicationUpdateCheck,
-                            )
+                            GuideScreen(onShowChangelog = ::showApplicationUpdateDialog)
                         }
 
                         AppPage.PROJECTS -> CompactWorkPage {
@@ -524,6 +563,8 @@ fun AiSyncApp(
                             updateResult = applicationUpdateResult,
                             isUpdateChecking = isApplicationUpdateChecking,
                             onUpdateCheckRequested = ::requestApplicationUpdateCheck,
+                            isIgnoringUpdate = isIgnoringApplicationUpdate,
+                            onUpdateIndicatorClicked = ::showApplicationUpdateDialog,
                             isActive = selectedPage == AppPage.SETTINGS,
                             onSettingsChanged = onApplicationSettingsChanged,
                             onExitRequested = onExitRequested,
@@ -545,6 +586,20 @@ fun AiSyncApp(
                 confirmButton = {
                     TextButton(onClick = { sessionDataRefreshWarning = null }) { Text("知道了") }
                 },
+            )
+        }
+
+        if (applicationUpdateDialogVisible) {
+            ChangelogDialog(
+                updateService = applicationUpdateService,
+                updateResult = applicationUpdateResult,
+                isUpdateChecking = isApplicationUpdateChecking,
+                onUpdateCheckRequested = ::requestApplicationUpdateCheck,
+                ignoredVersion = applicationSettings.ignoredApplicationUpdateVersion,
+                isIgnoringUpdate = isIgnoringApplicationUpdate,
+                ignoreUpdateError = applicationUpdateIgnoreError,
+                onIgnoreUpdateRequested = ::ignoreApplicationUpdate,
+                onDismiss = { applicationUpdateDialogVisible = false },
             )
         }
     }
@@ -633,6 +688,7 @@ internal fun startupRefreshWarningMessage(
  *
  * @param selectedPage 当前选中页面，用于高亮对应导航项。
  * @param hasUpdateAvailable 是否已确认存在更高的 GitHub 正式版；仅用于“设置”项右侧感叹号。
+ * @param onUpdateIndicatorClicked 用户点击感叹号时打开共享更新日志弹窗的回调。
  * @param onPageSelected 用户点击某个导航项时的回调；具体“切换页面”的状态变更由调用方
  * （[AiSyncApp]）负责，Sidebar 只负责上报“用户点了哪个页面”。
  */
@@ -640,6 +696,7 @@ internal fun startupRefreshWarningMessage(
 private fun Sidebar(
     selectedPage: AppPage,
     hasUpdateAvailable: Boolean,
+    onUpdateIndicatorClicked: () -> Unit,
     onPageSelected: (AppPage) -> Unit,
 ) {
     Surface(
@@ -693,14 +750,21 @@ private fun Sidebar(
                     )
                     if (page == AppPage.SETTINGS && hasUpdateAvailable) {
                         Spacer(Modifier.weight(1f))
-                        Badge(
-                            modifier = Modifier.semantics {
-                                contentDescription = "发现新版本，请进入设置查看应用更新"
-                            },
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError,
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .semantics {
+                                    contentDescription = "发现新版本，点击查看更新日志"
+                                }
+                                .clickable(onClick = onUpdateIndicatorClicked),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text("!", fontWeight = FontWeight.Bold)
+                            Badge(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            ) {
+                                Text("!", fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }

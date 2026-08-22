@@ -2468,6 +2468,61 @@ class CentralArtifactService(
             document = ruleConfigurationParser.parse(cached.tool, cached.path).document.copy(name = cached.name),
         )
         val draft = draftFromRuleOccurrence(refreshedOccurrence)
+        return saveImportedRuleDraft(draft, sourceProjectId = cached.projectId)
+    }
+
+    /**
+     * 把用户级发现中的一个明确 Rule 物理来源导入中央库。
+     *
+     * 用户目录不是项目，因此本入口不构造项目扫描缓存、项目关系或订阅。导入前通过
+     * [validateUserRuleSource] 重新扫描标准用户位置并复核路径、工具和实时指纹，再按来源工具解析
+     * 正文并复用项目 Rule 的中央 Revision 归并策略。成功只修改中央工作区、历史 Revision 和 SQLite，
+     * 不会写回、移动或删除用户级 Rule。
+     *
+     * @param source 用户级发现窗口当前选中的物理 Rule 来源。
+     * @param userHome 生成该发现快照的规范化用户主目录。
+     * @return 新建 Revision、重新激活历史 Revision 或内容无变化的导入结果。
+     * @throws IllegalArgumentException 来源类型或工具身份不合法时抛出。
+     * @throws IllegalStateException 来源离开标准位置、内容变化或解析失败时抛出。
+     */
+    fun importUserRule(source: UserConfigurationArtifact, userHome: Path): ArtifactImportResult {
+        val current = validateUserRuleSource(source, userHome)
+        val sourceTool = current.tools.singleOrNull()
+            ?: throw IllegalArgumentException(
+                "用户级 Rule 必须对应唯一工具，当前来源为：${current.tools.joinToString { it.displayName }}",
+            )
+        val expectedHash = requireNotNull(current.contentFingerprint) {
+            "用户级 Rule 缺少内容指纹，请重新扫描。"
+        }
+        val parsed = ruleConfigurationParser.parse(sourceTool, current.path)
+        val occurrence = RuleOccurrence(
+            projectId = "",
+            projectName = "当前用户",
+            name = current.name,
+            tool = sourceTool,
+            sourcePath = current.path,
+            sourceChecksum = expectedHash,
+            document = parsed.document.copy(name = current.name),
+            warnings = parsed.warnings,
+        )
+        val draft = draftFromRuleOccurrence(occurrence)
+        check(fileHasher.hash(current.path) == expectedHash) {
+            "用户级 Rule 在导入过程中发生变化，请重新扫描后再导入。"
+        }
+        return saveImportedRuleDraft(draft, sourceProjectId = null)
+    }
+
+    /**
+     * 按统一的内容优先、名称次之、历史 Revision 再次之策略保存已验证 Rule 草稿。
+     *
+     * @param draft 已从项目或用户物理来源重新解析得到的中央草稿。
+     * @param sourceProjectId 项目来源的稳定 ID；用户级来源必须传空，避免伪造项目关系。
+     * @return 中央 Rule 导入结果；文件与数据库补偿由 [saveManagedRuleInternal] 负责。
+     */
+    private fun saveImportedRuleDraft(
+        draft: ManagedRuleDraft,
+        sourceProjectId: String?,
+    ): ArtifactImportResult {
         val candidateHash = managedRuleSnapshotCodec.encode(draft).contentHash
         val ruleArtifacts = listLocalArtifacts().filter { it.type == ArtifactType.RULE }
         // 内容精确匹配优先于名称，保证用户修改中央标题后，从其它项目发现的同内容副本仍归到原制品。
@@ -2477,11 +2532,11 @@ class CentralArtifactService(
                 repository.listRevisions(artifact.id).firstOrNull { it.id == activeId }?.contentHash
             } == candidateHash
         }?.id ?: ruleArtifacts.firstOrNull {
-            it.normalizedName == normalizeName(cached.name)
+            it.normalizedName == normalizeName(draft.title)
         }?.id ?: ruleArtifacts.firstOrNull { artifact ->
             repository.listRevisions(artifact.id).any { it.contentHash == candidateHash }
         }?.id
-        return saveManagedRuleInternal(draft.copy(artifactId = existingArtifactId), sourceProjectId = cached.projectId)
+        return saveManagedRuleInternal(draft.copy(artifactId = existingArtifactId), sourceProjectId = sourceProjectId)
     }
 
     /**

@@ -4,6 +4,7 @@ import com.ttxp.aisync.domain.ApplicationSettings
 import com.ttxp.aisync.domain.CodexSkillDirectory
 import com.ttxp.aisync.domain.CursorSkillDirectory
 import com.ttxp.aisync.domain.CodexRuleDirectoryPolicy
+import com.ttxp.aisync.domain.CursorUserRulePluginNamePolicy
 import java.nio.file.Path
 
 /**
@@ -47,6 +48,7 @@ object AppPaths {
         startupSettings = settings.copy(
             dataDirectory = settings.dataDirectory?.toAbsolutePath()?.normalize(),
             skillWorkingDirectory = settings.skillWorkingDirectory?.toAbsolutePath()?.normalize(),
+            cursorUserRulePluginName = CursorUserRulePluginNamePolicy.normalize(settings.cursorUserRulePluginName),
         )
     }
 
@@ -150,6 +152,46 @@ object AppPaths {
         dataDirectory().resolve("state").resolve("mcp-test-results.json").toAbsolutePath().normalize()
 
     /**
+     * 返回用户级 Rule 所有权与激活状态证据的统一目录。
+     *
+     * 这些文件不参与宿主加载，不应散落在 `~/.codex` 或 Cursor 插件目录中；统一放入应用数据根后，
+     * 用户清理整套 AI Sync Tool 数据时可以一并移除。它们仍是覆盖判断所需的安全状态，不属于可在
+     * 同步过程中随意丢弃的临时缓存。
+     *
+     * @return 尚未保证存在的 `<data-root>/state/user-rules` 绝对路径。
+     */
+    fun userRuleStateDirectory(): Path =
+        resolveUserRuleStateDirectory(dataDirectory())
+
+    /**
+     * 根据明确应用数据根计算用户级 Rule 状态目录，供隔离测试和应用服务构造时复用。
+     *
+     * @param dataRoot 已解析的应用数据根；方法只计算路径，不创建目录。
+     * @return 规范化的 `<data-root>/state/user-rules` 绝对路径。
+     */
+    fun resolveUserRuleStateDirectory(dataRoot: Path): Path =
+        dataRoot.toAbsolutePath().normalize().resolve("state").resolve("user-rules")
+
+    /**
+     * 返回项目级 Rule 所有权清单的统一状态根。
+     *
+     * 每个已登记项目会继续按稳定项目 ID 建立子目录，项目源码树中不再生成 `.ai-sync-tool`。该目录
+     * 保存同步安全证据而非 Rule 正文，删除后不会删除项目 Rule，但后续覆盖或移除会因证据缺失重新
+     * 进入保守规划。
+     */
+    fun projectRuleStateDirectory(): Path =
+        resolveProjectRuleStateDirectory(dataDirectory())
+
+    /**
+     * 根据明确应用数据根计算项目级 Rule 状态目录。
+     *
+     * @param dataRoot 已解析的应用数据根；方法只计算路径，不创建目录。
+     * @return 规范化的 `<data-root>/state/project-rules` 绝对路径。
+     */
+    fun resolveProjectRuleStateDirectory(dataRoot: Path): Path =
+        dataRoot.toAbsolutePath().normalize().resolve("state").resolve("project-rules")
+
+    /**
      * 根据设置计算 MCP 预览工作区父目录，供生产入口和纯路径测试复用。
      *
      * @param settings 当前启动设置；通常沿用其中的数据根。
@@ -210,6 +252,15 @@ object AppPaths {
      * 重规划在同一进程内生成不同路径。既有订阅仍以数据库中的稳定目标路径为准。
      */
     fun codexRuleDirectory(): String = CodexRuleDirectoryPolicy.normalize(startupSettings.codexRuleDirectory)
+
+    /**
+     * 返回本进程用于 Cursor 用户级 Rule 的本地插件名称。
+     *
+     * 设置只在启动时固定；保存新名称后必须重启，保证用户环境发现、计划、执行前重规划和 writer
+     * 校验始终指向同一个插件根。父目录仍由协议固定为 `~/.cursor/plugins/local`。
+     */
+    fun cursorUserRulePluginName(): String =
+        CursorUserRulePluginNamePolicy.normalize(startupSettings.cursorUserRulePluginName)
 
     /**
      * 根据设置计算中央 Skill 工作目录。

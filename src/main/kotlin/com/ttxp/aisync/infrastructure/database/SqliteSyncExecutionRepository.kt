@@ -94,11 +94,6 @@ class SqliteSyncExecutionRepository(private val database: SqliteDatabase) : Sync
     /** {@inheritDoc} */
     override fun createRuleJob(plan: RuleSyncPlan, batchId: String?): SyncJob {
         val jobId = UUID.randomUUID().toString()
-        /*
-         * Codex Guidance 根允许由设置改成任意安全项目相对目录，不能再按固定父目录层数从目标文件
-         * 反推项目根。作业创建时从已登记项目读取权威根路径，随后只用它定位 manifest。
-         */
-        val projectRoot = findRegisteredProjectRoot(plan.projectId)
         val job = SyncJob(
             id = jobId,
             // 混合同步由编排层传入统一批次；独立 Rule 同步仍以自身作业 ID 作为批次。
@@ -128,41 +123,15 @@ class SqliteSyncExecutionRepository(private val database: SqliteDatabase) : Sync
                     ruleManagementMode = operation.managementMode,
                     desiredTargetHash = operation.desiredTargetHash,
                     expectedPreviousContainerHash = operation.containerHash,
-                    manifestPath = when (operation.managementMode) {
-                        RuleTargetManagementMode.MANAGED_BLOCK ->
-                            operation.targetPath.parent.resolve(".ai-sync-tool/rule-manifest.json").normalize()
-                        RuleTargetManagementMode.REFERENCED_GUIDANCE -> {
-                            val normalizedTarget = operation.targetPath.toAbsolutePath().normalize()
-                            require(normalizedTarget.startsWith(projectRoot) && normalizedTarget != projectRoot) {
-                                "Codex Guidance 目标路径越出已登记项目：$normalizedTarget"
-                            }
-                            projectRoot.resolve(".ai-sync-tool/rule-manifest.json").normalize()
-                        }
-                        RuleTargetManagementMode.INDEPENDENT_FILE -> null
-                    },
+                    // manifest 由规划器按稳定项目 ID 解析到应用数据目录；仓储只持久化安全快照，
+                    // 禁止再从项目目标路径反向拼出项目内 `.ai-sync-tool`。
+                    manifestPath = operation.manifestPath,
                     expectedManifestHash = operation.manifestHash,
                     desiredManifestHash = operation.desiredManifestHash,
                 )
             },
         )
         return job
-    }
-
-    /**
-     * 读取 Rule 作业所属项目的权威根目录。
-     *
-     * @param projectId [RuleSyncPlan] 中的已登记项目 ID，不可为空。
-     * @return 数据库保存的规范化绝对项目根；方法不要求目标目录已经存在。
-     * @throws IllegalArgumentException 项目在计划后被删除或根路径为空时抛出，作业不会落库。
-     */
-    private fun findRegisteredProjectRoot(projectId: String): Path = database.connect().use { connection ->
-        connection.prepareStatement("SELECT root_path FROM project WHERE id = ?").use { statement ->
-            statement.setString(1, projectId)
-            statement.executeQuery().use { resultSet ->
-                require(resultSet.next()) { "Rule 同步项目不存在或已被删除：$projectId" }
-                Path.of(resultSet.getString("root_path")).toAbsolutePath().normalize()
-            }
-        }
     }
 
     /** 在单个事务内保存作业头和按预览顺序排列的操作恢复快照。 */

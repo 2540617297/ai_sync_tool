@@ -53,6 +53,36 @@ class ApplicationSettingsServiceTest {
     }
 
     /**
+     * 场景：用户修改 Cursor 用户级 Rule 插件名，并尝试输入含路径分隔符或大写字符的名称。
+     * 预期：安全名称持久化且要求重启；非法名称在设置文件写入前被拒绝，已保存值保持不变。
+     */
+    @Test
+    fun `cursor user rule plugin name update requires restart and rejects unsafe names`() {
+        val temp = createTempDirectory("ai-sync-cursor-user-rule-plugin")
+        val current = ApplicationSettings(dataDirectory = temp.resolve("data"))
+        AppPaths.initialize(current)
+        try {
+            val store = ApplicationSettingsStore(temp.resolve("settings.properties"))
+            store.save(current)
+            val service = ApplicationSettingsService(
+                store = store,
+                database = SqliteDatabase(temp.resolve("data/sync.db")),
+            )
+
+            val result = service.save(current.copy(cursorUserRulePluginName = "team-user-rules"))
+
+            assertTrue(result.restartRequired)
+            assertEquals("team-user-rules", store.load().cursorUserRulePluginName)
+            assertFailsWith<IllegalArgumentException> {
+                service.save(result.settings.copy(cursorUserRulePluginName = "../TeamRules"))
+            }
+            assertEquals("team-user-rules", store.load().cursorUserRulePluginName)
+        } finally {
+            AppPaths.initialize(ApplicationSettings())
+        }
+    }
+
+    /**
      * 场景：应用数据目录使用默认派生的中央 Skill 根，用户只选择另一个应用数据目录。
      * 预期：服务只保存下次启动使用的定位指针，不复制中央 Skill、不创建新数据目录内容，也不改写
      * 旧 SQLite 的 working_path；因此切回旧数据目录时仍能恢复原有完整关系。

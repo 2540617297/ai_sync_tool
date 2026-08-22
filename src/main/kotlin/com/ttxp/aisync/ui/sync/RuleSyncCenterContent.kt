@@ -43,6 +43,10 @@ import androidx.compose.ui.unit.sp
 import com.ttxp.aisync.application.RuleSyncPlanningService
 import com.ttxp.aisync.application.RuleSyncExecutionApproval
 import com.ttxp.aisync.application.RuleSyncExecutionService
+import com.ttxp.aisync.application.RuleDeploymentRemovalApproval
+import com.ttxp.aisync.application.RuleProjectAgentsEditDraft
+import com.ttxp.aisync.application.RuleProjectAgentsEditSnapshot
+import com.ttxp.aisync.application.RuleProjectAgentsEditorService
 import com.ttxp.aisync.domain.RegisteredProject
 import com.ttxp.aisync.domain.RuleCentralArtifactSummary
 import com.ttxp.aisync.domain.RuleContentChangeType
@@ -96,6 +100,9 @@ internal fun RuleSyncCenterContent(
     var pendingRemoval by remember { mutableStateOf<SubscriptionView?>(null) }
     var pendingDeploymentRemoval by remember { mutableStateOf<SubscriptionView?>(null) }
     var deploymentRemovalPlan by remember { mutableStateOf<RuleSyncPlan?>(null) }
+    // 删除冲突下的 AGENTS 编辑会话不进入页面持久状态；取消删除即释放明文草稿。
+    var projectAgentsEditSnapshot by remember { mutableStateOf<RuleProjectAgentsEditSnapshot?>(null) }
+    var projectAgentsEditDraft by remember { mutableStateOf<RuleProjectAgentsEditDraft?>(null) }
     var pendingLegacyMigration by remember { mutableStateOf<SubscriptionView?>(null) }
     var legacyMigrationPlan by remember { mutableStateOf<RuleSyncPlan?>(null) }
     var showExecutionConfirmation by remember { mutableStateOf(false) }
@@ -104,6 +111,9 @@ internal fun RuleSyncCenterContent(
     // 页面保留后可能多次接收制品库导航；首次恢复和后续请求必须串行，避免旧快照覆盖新选择。
     var initialLoadCompleted by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
+    val projectAgentsEditorService = remember(planningService) {
+        RuleProjectAgentsEditorService(planningService)
+    }
 
     /** 一次读取页面列表，刷新后旧计划立即失效，避免展示过期目标 Hash。 */
     suspend fun reload(preferredArtifactId: String? = selectedArtifactId) {
@@ -261,6 +271,7 @@ internal fun RuleSyncCenterContent(
                                 )
                             }
                         }.onSuccess { generated ->
+                            projectAgentsEditDraft = null
                             pendingDeploymentRemoval = view
                             deploymentRemovalPlan = generated
                         }.onFailure { error ->
@@ -356,7 +367,7 @@ internal fun RuleSyncCenterContent(
         )
     }
 
-    pendingDeploymentRemoval?.let { view ->
+    pendingDeploymentRemoval?.takeIf { projectAgentsEditSnapshot == null }?.let { view ->
         val removalPlan = deploymentRemovalPlan
         val operation = removalPlan?.operations?.singleOrNull()
         val canRemove = operation?.executionSupported == true &&
@@ -366,6 +377,7 @@ internal fun RuleSyncCenterContent(
                 if (!isBusy) {
                     pendingDeploymentRemoval = null
                     deploymentRemovalPlan = null
+                    projectAgentsEditDraft = null
                 }
             },
             title = { Text("从项目移除 Rule") },
@@ -373,7 +385,7 @@ internal fun RuleSyncCenterContent(
                 Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     Text("${view.artifactName} → ${view.projectName}（${view.subscription.targetTool.displayName}）")
                     Text(
-                        "将删除该 Rule 的受管区块和 manifest 条目，并取消订阅；中央制品、其它项目部署和区块外项目内容不受影响。",
+                        "将按目标协议删除该 Rule 的可信项目内容并取消订阅；中央制品、其它项目部署和项目自有内容不受影响。",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -391,7 +403,7 @@ internal fun RuleSyncCenterContent(
                         }
                     }
                     if (!canRemove) {
-                        Text("当前现场无法证明可安全删除，项目文件不会修改。", color = RuleConflictText, fontSize = 11.sp)
+                        Text(ruleRemovalBlockingMessage(operation), color = RuleConflictText, fontSize = 11.sp)
                     }
                 }
             },
@@ -404,10 +416,16 @@ internal fun RuleSyncCenterContent(
                             isBusy = true
                             errorMessage = null
                             runCatching {
-                                withContext(Dispatchers.IO) { executionService.executeRemoval(confirmedPlan) }
+                                withContext(Dispatchers.IO) {
+                                    executionService.executeRemoval(
+                                        confirmedPlan,
+                                        RuleDeploymentRemovalApproval(projectAgentsEditDraft),
+                                    )
+                                }
                             }.onSuccess {
                                 pendingDeploymentRemoval = null
                                 deploymentRemovalPlan = null
+                                projectAgentsEditDraft = null
                                 reload(selectedArtifactId)
                                 plans = emptyList()
                                 statusMessage = "已从项目移除 Rule 受管区块并取消订阅。"
@@ -420,13 +438,74 @@ internal fun RuleSyncCenterContent(
                 ) { Text("确认移除") }
             },
             dismissButton = {
-                TextButton(
-                    enabled = !isBusy,
-                    onClick = {
-                        pendingDeploymentRemoval = null
-                        deploymentRemovalPlan = null
-                    },
-                ) { Text("取消") }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (canEditAgentsForRuleRemoval(operation)) {
+                        TextButton(
+                            enabled = !isBusy,
+                            onClick = {
+                                coroutineScope.launch {
+                                    isBusy = true
+                                    errorMessage = null
+                                    runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            projectAgentsEditorService.open(
+                                                view.subscription.projectId,
+                                                view.subscription.artifactId,
+                                            )
+                                        }
+                                    }.onSuccess { snapshot -> projectAgentsEditSnapshot = snapshot }
+                                        .onFailure { error ->
+                                            errorMessage = error.message ?: "无法打开项目 AGENTS.md。"
+                                        }
+                                    isBusy = false
+                                }
+                            },
+                        ) { Text("编辑 AGENTS.md") }
+                    }
+                    TextButton(
+                        enabled = !isBusy,
+                        onClick = {
+                            pendingDeploymentRemoval = null
+                            deploymentRemovalPlan = null
+                            projectAgentsEditDraft = null
+                        },
+                    ) { Text("取消") }
+                }
+            },
+        )
+    }
+
+    projectAgentsEditSnapshot?.let { snapshot ->
+        RuleProjectAgentsEditorDialog(
+            snapshot = snapshot,
+            isBusy = isBusy,
+            onDismiss = { projectAgentsEditSnapshot = null },
+            onSave = { editedContent ->
+                coroutineScope.launch {
+                    isBusy = true
+                    errorMessage = null
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            val draft = projectAgentsEditorService.stage(snapshot, editedContent)
+                            val refreshedPlan = planningService.buildRemovalPlan(
+                                snapshot.projectId,
+                                snapshot.artifactId,
+                                ToolType.CODEX,
+                                draft,
+                            )
+                            draft to refreshedPlan
+                        }
+                    }.onSuccess { (draft, refreshedPlan) ->
+                        projectAgentsEditSnapshot = null
+                        projectAgentsEditDraft = draft
+                        deploymentRemovalPlan = refreshedPlan
+                        plans = emptyList()
+                        statusMessage = "AGENTS.md 修改已暂存并重新检查；确认移除前项目文件未修改。"
+                    }.onFailure { error ->
+                        errorMessage = error.message ?: "暂存项目 AGENTS.md 修改失败。"
+                    }
+                    isBusy = false
+                }
             },
         )
     }
@@ -510,7 +589,8 @@ internal fun RuleSyncCenterContent(
             val operations = plan.operations.filter { operation ->
                 val operationSafe = operation.operationType != SyncOperationType.CONFLICT ||
                     operation.state == SyncState.UNMANAGED
-                operation.executionSupported && operation.compatibility.allowed && operationSafe
+                operation.executionSupported && operation.compatibility.allowed && operationSafe &&
+                    !operation.auxiliaryAppendApprovalRequired
             }
             if (operations.isEmpty()) null else plan.copy(operations = operations)
         }

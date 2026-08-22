@@ -280,6 +280,59 @@ class ApplicationHistoryCleanupServiceTest {
         }
     }
 
+    /**
+     * 场景：数据库只有一条不带备份的已成功用户级 Rule 同步审计。
+     * 预期：预览仍必须显示可清理，并在执行后精确返回 Rule 审计计数，避免设置页
+     * 因备份数为 0 而误报“没有可清理的数据”。
+     */
+    @Test
+    fun `counts terminal user rule audit even when it has no backup`() {
+        val temp = Files.createTempDirectory("ai-sync-history-cleanup-user-rule-test")
+        try {
+            val database = SqliteDatabase(temp.resolve("sync.db"))
+            database.connect().use { connection ->
+                connection.prepareStatement(
+                    """
+                    INSERT INTO user_rule_sync_audit(
+                        id, batch_id, artifact_id, active_version_id, rule_name, target_tool, protocol,
+                        target_path, operation_type, expected_central_hash, status, created_at, completed_at
+                    ) VALUES (
+                        'user-rule-finished', 'user-rule-finished-batch', 'artifact', 'version', 'rule',
+                        'CODEX', 'CODEX_USER_REFERENCED_GUIDANCE', 'target-user-rule', 'CREATE',
+                        'central-hash', 'SUCCEEDED', ?, ?
+                    )
+                    """.trimIndent(),
+                ).use { statement ->
+                    statement.setString(1, Instant.EPOCH.toString())
+                    statement.setString(2, Instant.EPOCH.toString())
+                    statement.executeUpdate()
+                }
+            }
+            val service = ApplicationHistoryCleanupService(
+                database = database,
+                backupRoot = temp.resolve("backups"),
+            )
+
+            val preview = service.preview()
+            assertEquals(1, preview.userRuleSyncAuditCount)
+            assertEquals(0, preview.backupBatchCount)
+            assertTrue(preview.hasClearableData)
+
+            val result = service.clear()
+            assertEquals(1, result.userRuleSyncAuditCount)
+            database.connect().use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.executeQuery("SELECT COUNT(*) FROM user_rule_sync_audit").use { resultSet ->
+                        assertTrue(resultSet.next())
+                        assertEquals(0, resultSet.getInt(1))
+                    }
+                }
+            }
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
     /** 写入一个终态 MCP、一个 STARTED MCP 和一个终态 Skill 审计，覆盖两类独立操作日志。 */
     private fun insertRemovalAudits(database: SqliteDatabase) {
         database.connect().use { connection ->

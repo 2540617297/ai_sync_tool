@@ -125,6 +125,67 @@ class RuleSyncExecutionServiceTest {
     }
 
     /**
+     * 验证目标：Codex 受管入口被人工改写且 ref 删除后，允许显式授权保留现场并在文件尾追加。
+     * 场景：Guidance 与基线仍一致，AGENTS 标题、简介和 REQUIRED 提示都被改写，无法安全原位替换。
+     * 预期：规划标记逐卡授权；无授权执行失败且不写文件，授权后原子追加标准入口并恢复稳定计划。
+     */
+    @Test
+    fun `requires approval before appending codex entry after manual agents changes`() {
+        val fixture = createFixture("rule-agents-approved-append")
+        try {
+            val artifact = fixture.central.saveManagedRule(
+                ManagedRuleDraft(
+                    title = "java-dev-standards",
+                    kind = ManagedRuleKind.STANDARD_TEXT,
+                    content = "# Java 开发规范\n",
+                    supportedTools = setOf(ToolType.CODEX),
+                    routingTitle = "java-dev-standards",
+                    routingSummary = "Java 代码开发规范。在编写、修改、重构或审查 Java 代码（*.java）时使用此规则",
+                    applicationScope = RuleApplicationScope.REQUIRED,
+                ),
+            ).artifact
+            fixture.planning.subscribe(fixture.targetId, artifact.id, ToolType.CODEX)
+            val initialPlan = fixture.planning.buildPlan(fixture.targetId)
+            fixture.execution().execute(initialPlan)
+
+            val agents = fixture.target.resolve("AGENTS.md")
+            val manual = buildString {
+                append("# 项目说明\r\n\r\n测试\r\n")
+                append("### java-dev-standards测试\r\n\r\n")
+                append("Java 代码开发规范。在编写、修改、重构或审查 Java 代码（*.java）时使用此规则 测试\r\n\r\n")
+                append("处理相关任务前，必须完整读取并遵守：测试")
+            }
+            Files.writeString(agents, manual)
+
+            val appendPlan = fixture.planning.buildPlan(fixture.targetId)
+            val operation = appendPlan.operations.single()
+            assertTrue(operation.auxiliaryAppendApprovalRequired)
+            assertTrue(operation.containerHash != operation.desiredContainerHash)
+
+            assertFailsWith<IllegalArgumentException> {
+                fixture.execution().execute(appendPlan)
+            }
+            assertEquals(manual, Files.readString(agents))
+
+            val result = fixture.execution().execute(
+                appendPlan,
+                RuleSyncExecutionApproval(agentsAppendSubscriptionIds = setOf(operation.subscriptionId)),
+            )
+            val installed = Files.readString(agents)
+            assertEquals(1, result.writes.size)
+            assertTrue(installed.startsWith(manual))
+            assertTrue(installed.contains("\r\n\r\n# java-dev-standards\r\n"))
+            assertEquals(2, Regex("\\.codex/guidance/java-dev-standards\\.md").findAll(installed).count())
+
+            val stable = fixture.planning.buildPlan(fixture.targetId).operations.single()
+            assertFalse(stable.auxiliaryAppendApprovalRequired)
+            assertEquals(stable.containerHash, stable.desiredContainerHash)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
      * 场景：旧测试版已经为 Cursor MDC 保存 Codex → AGENTS.md 订阅，但从未成功同步、没有基线。
      * 预期：首次执行安全升级为 Guidance Bundle；订阅 ID 即使仍保留旧路径，也能由 manifest 证明
      * 已切换协议，下一次规划保持 IN_SYNC。manifest 被误删时，只要 Guidance Hash 仍精确命中最后成功
@@ -188,6 +249,294 @@ class RuleSyncExecutionServiceTest {
             assertEquals(RuleTargetManagementMode.INDEPENDENT_FILE, blocked.managementMode)
             assertEquals(SyncState.CONFLICT, blocked.state)
             assertTrue(blocked.warnings.any { it.contains("旧式 Codex 整文件") })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * 场景：一条 Codex Guidance 已成功部署，AGENTS.md 同时包含项目自有说明和应用生成的唯一引用。
+     * 预期：删除计划可执行；确认后 Guidance 不存在、对应引用与 manifest 身份被清理，项目自有说明和
+     * 中央 Rule 保持不变，最后才删除订阅及其基线。
+     */
+    @Test
+    fun `removes codex guidance and its exact auxiliary identity`() {
+        val fixture = createFixture("rule-referenced-removal")
+        try {
+            val artifact = fixture.central.saveManagedRule(
+                ManagedRuleDraft(
+                    title = "Java Removal Guidance",
+                    kind = ManagedRuleKind.STANDARD_TEXT,
+                    content = "## Java removal body\n",
+                    supportedTools = setOf(ToolType.CODEX),
+                    routingSummary = "修改 Java 文件时使用。",
+                ),
+            ).artifact
+            fixture.planning.subscribe(fixture.targetId, artifact.id, ToolType.CODEX)
+            val agents = fixture.target.resolve("AGENTS.md")
+            write(agents, "# Project-owned instructions\n\nKeep this paragraph.\n")
+            fixture.execution().execute(fixture.planning.buildPlan(fixture.targetId))
+            val deployed = fixture.planning.buildPlan(fixture.targetId).operations.single()
+
+            val removalPlan = fixture.planning.buildRemovalPlan(fixture.targetId, artifact.id, ToolType.CODEX)
+            val removal = removalPlan.operations.single()
+            assertEquals(RuleTargetManagementMode.REFERENCED_GUIDANCE, removal.managementMode)
+            assertEquals(com.ttxp.aisync.domain.SyncOperationType.DELETE, removal.operationType)
+            assertTrue(removal.executionSupported)
+            assertEquals(RuleContentChangeType.DELETE, removal.contentDiff?.changeType)
+
+            fixture.execution().executeRemoval(removalPlan)
+
+            assertFalse(Files.exists(deployed.targetPath))
+            val remainingAgents = Files.readString(agents)
+            assertTrue(remainingAgents.startsWith("# Project-owned instructions\n\nKeep this paragraph.\n"))
+            assertFalse(remainingAgents.contains(".codex/guidance/"))
+            assertTrue(RuleProjectManifestCodec().read(fixture.target).containers.isEmpty())
+            assertTrue(fixture.planning.listSubscriptions().none { it.subscription.id == removal.subscriptionId })
+            assertNotNull(fixture.central.loadManagedRuleDraft(artifact.id))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * 场景：Codex Rule 部署后，用户把 AGENTS 引用展示文本改写，导致自动删除为避免悬空引用而阻断。
+     * 预期：应用内编辑服务允许用户删除相关引用并只暂存内存草稿；重新规划后删除按钮恢复可用，磁盘
+     * 内容保持原样；最终确认才将草稿、Guidance 删除和 manifest 更新作为同一事务提交。
+     */
+    @Test
+    fun `edits rewritten agents reference and unblocks codex removal`() {
+        val fixture = createFixture("rule-agents-removal-editor")
+        try {
+            val artifact = fixture.central.saveManagedRule(
+                ManagedRuleDraft(
+                    title = "Editable Java Guidance",
+                    kind = ManagedRuleKind.STANDARD_TEXT,
+                    content = "## Editable Java body\n",
+                    supportedTools = setOf(ToolType.CODEX),
+                    routingSummary = "编辑器删除引用测试。",
+                ),
+            ).artifact
+            fixture.planning.subscribe(fixture.targetId, artifact.id, ToolType.CODEX)
+            val agents = fixture.target.resolve("AGENTS.md")
+            write(agents, "# Project instructions\n")
+            fixture.execution().execute(fixture.planning.buildPlan(fixture.targetId))
+            val deployed = fixture.planning.buildPlan(fixture.targetId).operations.single()
+            val referencePath = fixture.target.relativize(deployed.targetPath).joinToString("/")
+            Files.writeString(
+                agents,
+                Files.readString(agents).replace(
+                    "- [$referencePath]($referencePath)",
+                    "- [用户改写的 Rule 引用]($referencePath)",
+                ),
+            )
+            val blocked = fixture.planning.buildRemovalPlan(fixture.targetId, artifact.id, ToolType.CODEX).operations.single()
+            assertFalse(blocked.executionSupported)
+            assertTrue(blocked.warnings.any { it.contains("AGENTS") && it.contains("人工") })
+
+            val editor = RuleProjectAgentsEditorService(fixture.planning)
+            val snapshot = editor.open(fixture.targetId, artifact.id)
+            assertTrue(snapshot.guidanceReferencePath.startsWith(".codex/guidance/"))
+            val originalAgents = Files.readString(agents)
+            val draft = editor.stage(snapshot, "# Project instructions\n")
+            val refreshedPlan = fixture.planning.buildRemovalPlan(
+                fixture.targetId,
+                artifact.id,
+                ToolType.CODEX,
+                draft,
+            )
+            val refreshed = refreshedPlan.operations.single()
+
+            assertTrue(refreshed.executionSupported)
+            assertEquals(originalAgents, Files.readString(agents))
+
+            fixture.execution().executeRemoval(refreshedPlan, RuleDeploymentRemovalApproval(draft))
+
+            assertEquals("# Project instructions\n", Files.readString(agents))
+            assertFalse(Files.exists(deployed.targetPath))
+            assertTrue(fixture.planning.listSubscriptions().none { it.subscription.artifactId == artifact.id })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * 场景：用户打开应用内 AGENTS 编辑器后，外部 IDE 又修改了同一文件。
+     * 预期：暂存前实时 Hash 复核拒绝接受草稿，外部内容保持不变，用户必须重新打开后合并。
+     */
+    @Test
+    fun `rejects agents editor save after external modification`() {
+        val fixture = createFixture("rule-agents-editor-stale")
+        try {
+            val artifact = fixture.central.saveManagedRule(
+                ManagedRuleDraft(
+                    title = "Stale Java Guidance",
+                    kind = ManagedRuleKind.STANDARD_TEXT,
+                    content = "## Stale body\n",
+                    supportedTools = setOf(ToolType.CODEX),
+                    routingSummary = "并发修改测试。",
+                ),
+            ).artifact
+            fixture.planning.subscribe(fixture.targetId, artifact.id, ToolType.CODEX)
+            fixture.execution().execute(fixture.planning.buildPlan(fixture.targetId))
+            val editor = RuleProjectAgentsEditorService(fixture.planning)
+            val snapshot = editor.open(fixture.targetId, artifact.id)
+            val external = snapshot.content + "\n外部 IDE 新增说明。\n"
+            Files.writeString(snapshot.agentsPath, external)
+
+            val error = assertFailsWith<IllegalStateException> {
+                editor.stage(snapshot, "# User draft\n")
+            }
+
+            assertTrue(error.message.orEmpty().contains("其它程序修改"))
+            assertEquals(external, Files.readString(snapshot.agentsPath))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * 场景：用户已经暂存可解除阻断的 AGENTS 草稿，最终确认前外部 IDE 修改了磁盘文件。
+     * 预期：执行前重规划识别 Hash 漂移并拒绝整个 Bundle；外部内容、Guidance 和订阅全部保持不变。
+     */
+    @Test
+    fun `rejects staged agents removal after external modification`() {
+        val fixture = createFixture("rule-agents-staged-removal-stale")
+        try {
+            val artifact = fixture.central.saveManagedRule(
+                ManagedRuleDraft(
+                    title = "Staged Stale Guidance",
+                    kind = ManagedRuleKind.STANDARD_TEXT,
+                    content = "## Staged stale body\n",
+                    supportedTools = setOf(ToolType.CODEX),
+                    routingSummary = "确认前并发修改测试。",
+                ),
+            ).artifact
+            fixture.planning.subscribe(fixture.targetId, artifact.id, ToolType.CODEX)
+            fixture.execution().execute(fixture.planning.buildPlan(fixture.targetId))
+            val deployed = fixture.planning.buildPlan(fixture.targetId).operations.single()
+            val editor = RuleProjectAgentsEditorService(fixture.planning)
+            val snapshot = editor.open(fixture.targetId, artifact.id)
+            val draft = editor.stage(snapshot, "# User-owned instructions\n")
+            val removalPlan = fixture.planning.buildRemovalPlan(
+                fixture.targetId,
+                artifact.id,
+                ToolType.CODEX,
+                draft,
+            )
+            assertTrue(removalPlan.operations.single().executionSupported)
+            val external = snapshot.content + "\n外部 IDE 在确认前新增说明。\n"
+            Files.writeString(snapshot.agentsPath, external)
+
+            assertFailsWith<StaleSyncPlanException> {
+                fixture.execution().executeRemoval(removalPlan, RuleDeploymentRemovalApproval(draft))
+            }
+
+            assertEquals(external, Files.readString(snapshot.agentsPath))
+            assertTrue(Files.isRegularFile(deployed.targetPath))
+            assertTrue(fixture.planning.listSubscriptions().any { it.subscription.artifactId == artifact.id })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * 场景：Cursor 独立 Rule 已成功部署且目标仍等于最后成功基线。
+     * 预期：删除使用独立文件安全写入器的持久化备份与原子移动协议，成功后文件和订阅都消失；中央
+     * Revision 不受项目级移除影响。
+     */
+    @Test
+    fun `removes trusted cursor independent rule file`() {
+        val fixture = createFixture("rule-independent-removal")
+        try {
+            val artifactId = fixture.importCursorRule("removable", "# Removable Cursor rule\n")
+            fixture.planning.subscribe(fixture.targetId, artifactId, ToolType.CURSOR)
+            fixture.execution().execute(fixture.planning.buildPlan(fixture.targetId))
+            val deployed = fixture.planning.buildPlan(fixture.targetId).operations.single()
+
+            val removalPlan = fixture.planning.buildRemovalPlan(fixture.targetId, artifactId, ToolType.CURSOR)
+            val removal = removalPlan.operations.single()
+            assertEquals(RuleTargetManagementMode.INDEPENDENT_FILE, removal.managementMode)
+            assertEquals(SyncState.IN_SYNC, removal.state)
+            assertTrue(removal.executionSupported)
+
+            fixture.execution().executeRemoval(removalPlan)
+
+            assertFalse(Files.exists(deployed.targetPath))
+            assertTrue(fixture.planning.listSubscriptions().none { it.subscription.id == removal.subscriptionId })
+            assertNotNull(fixture.central.loadManagedRuleDraft(artifactId))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * 场景：Cursor Rule 同步后被项目人工修改，再请求从项目移除。
+     * 预期：规划识别为本地修改并关闭执行安全门，执行器拒绝调用且项目文件、订阅均保持不变。
+     */
+    @Test
+    fun `blocks independent rule removal after local modification`() {
+        val fixture = createFixture("rule-independent-removal-blocked")
+        try {
+            val artifactId = fixture.importCursorRule("locally-modified", "# Central body\n")
+            fixture.planning.subscribe(fixture.targetId, artifactId, ToolType.CURSOR)
+            fixture.execution().execute(fixture.planning.buildPlan(fixture.targetId))
+            val target = fixture.planning.buildPlan(fixture.targetId).operations.single().targetPath
+            Files.writeString(target, "# User changed body\n")
+
+            val removalPlan = fixture.planning.buildRemovalPlan(fixture.targetId, artifactId, ToolType.CURSOR)
+            val removal = removalPlan.operations.single()
+            assertEquals(SyncState.LOCAL_MODIFIED, removal.state)
+            assertFalse(removal.executionSupported)
+            assertFailsWith<IllegalArgumentException> { fixture.execution().executeRemoval(removalPlan) }
+            assertEquals("# User changed body\n", Files.readString(target))
+            assertTrue(fixture.planning.listSubscriptions().any { it.subscription.id == removal.subscriptionId })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * 场景：Codex Rule 已成功同步，但项目 manifest 来自当前程序不支持的更高 schema。
+     * 预期：规划保留旧清单 Hash 并生成可授权的 UNMANAGED 重建项；无精确授权不得改文件，授权后通过
+     * 现有 Bundle 备份事务重建当前 schema，Guidance 与 AGENTS 内容保持有效，重新规划回到 IN_SYNC。
+     */
+    @Test
+    fun `rebuilds unsupported codex manifest only after exact approval`() {
+        val fixture = createFixture("rule-rebuild-unsupported-manifest")
+        try {
+            val artifact = fixture.central.saveManagedRule(
+                ManagedRuleDraft(
+                    title = "Manifest Upgrade Guidance",
+                    kind = ManagedRuleKind.STANDARD_TEXT,
+                    content = "## Upgrade body\n",
+                    supportedTools = setOf(ToolType.CODEX),
+                    routingSummary = "验证 manifest 安全重建。",
+                ),
+            ).artifact
+            fixture.planning.subscribe(fixture.targetId, artifact.id, ToolType.CODEX)
+            fixture.execution().execute(fixture.planning.buildPlan(fixture.targetId))
+
+            val manifestPath = RuleProjectManifestCodec().path(fixture.target)
+            val unsupported = """{"schemaVersion":2,"containers":[{"futureField":true}]}"""
+            Files.writeString(manifestPath, unsupported)
+
+            val rebuildPlan = fixture.planning.buildPlan(fixture.targetId)
+            val operation = rebuildPlan.operations.single()
+            assertEquals(SyncState.UNMANAGED, operation.state)
+            assertTrue(operation.executionSupported)
+            assertTrue(operation.warnings.any { it.contains("备份旧文件") && it.contains("重建为 v1") })
+            assertFailsWith<IllegalArgumentException> { fixture.execution().execute(rebuildPlan) }
+            assertEquals(unsupported, Files.readString(manifestPath))
+
+            fixture.execution().execute(
+                rebuildPlan,
+                RuleSyncExecutionApproval(setOf(operation.subscriptionId)),
+            )
+
+            val rebuilt = RuleProjectManifestCodec().read(fixture.target)
+            assertEquals(artifact.id, rebuilt.containers.single().rules.single().artifactId)
+            assertEquals(SyncState.IN_SYNC, fixture.planning.buildPlan(fixture.targetId).operations.single().state)
         } finally {
             fixture.close()
         }

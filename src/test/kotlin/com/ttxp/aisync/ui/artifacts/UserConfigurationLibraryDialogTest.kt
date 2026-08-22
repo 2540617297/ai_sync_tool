@@ -1,6 +1,8 @@
 package com.ttxp.aisync.ui.artifacts
 
 import com.ttxp.aisync.application.CentralUserMcpSyncState
+import com.ttxp.aisync.application.CentralUserRuleSyncState
+import com.ttxp.aisync.application.CentralUserRuleSyncTarget
 import com.ttxp.aisync.domain.ArtifactType
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.domain.UserConfigurationArtifact
@@ -84,6 +86,78 @@ class UserConfigurationLibraryDialogTest {
     }
 
     /**
+     * 场景：用户从 MCP 切换到 Rule 用户级发现二级框。
+     * 预期：说明文案明确 Rule 按物理文件隔离并支持导入；安全摘要标出 Markdown 与 SHA-256，不能
+     * 继续显示只适用于 MCP 的跨工具合并说明。
+     */
+    @Test
+    fun `describes rule discovery and fingerprint with rule semantics`() {
+        val rule = group(
+            name = "review",
+            type = ArtifactType.RULE,
+            tool = ToolType.CLAUDE,
+            path = "C:/Users/test/.claude/rules/review.md",
+        ).sources.single()
+
+        assertEquals(
+            "同名 Rule 按物理来源隔离；每个文件可独立查看、对比并导入中央库。",
+            userConfigurationDialogDescription(ArtifactType.RULE),
+        )
+        assertEquals(
+            "未关联中央 Rule · 原文件 SHA-256 aaaaaaaaaaaa",
+            userConfigurationSourceSafeSummary(ArtifactType.RULE, rule),
+        )
+    }
+
+    /**
+     * 场景：中央 Rule 已通过三端用户协议同步，用户级发现再次扫描到对应物理正文。
+     * 预期：协议完全一致时按钮显示“已同步”并禁用；正文一致但 AGENTS/清单待修复时同样禁止重复
+     * 导回中央；只有真实正文不同才提供“导入更新”。原始文件 Hash 仅作为来源指纹展示。
+     */
+    @Test
+    fun `disables rule import when rendered user protocol content is synchronized`() {
+        val rule = group(
+            name = "review",
+            type = ArtifactType.RULE,
+            tool = ToolType.CODEX,
+            path = "C:/Users/test/.codex/guidance/review.md",
+        ).sources.single()
+
+        val synced = userRuleImportAction(
+            rule,
+            mapOf("review" to mapOf(ToolType.CODEX to ruleTarget(CentralUserRuleSyncState.SYNCED, rule))),
+        )
+        val repair = userRuleImportAction(
+            rule,
+            mapOf("review" to mapOf(ToolType.CODEX to ruleTarget(CentralUserRuleSyncState.PENDING_UPDATE, rule))),
+        )
+        val different = userRuleImportAction(
+            rule,
+            mapOf("review" to mapOf(ToolType.CODEX to ruleTarget(CentralUserRuleSyncState.DIFFERENT, rule))),
+        )
+        val sameNameOtherProtocol = userRuleImportAction(
+            rule,
+            mapOf(
+                "review" to mapOf(
+                    ToolType.CODEX to CentralUserRuleSyncTarget(
+                        CentralUserRuleSyncState.SYNCED,
+                        Path.of("C:/Users/test/.codex/rules/review.rules"),
+                    ),
+                ),
+            ),
+        )
+
+        assertEquals(UserRuleImportAction(false, "已同步", CentralUserRuleSyncState.SYNCED), synced)
+        assertEquals(UserRuleImportAction(false, "正文已同步", CentralUserRuleSyncState.PENDING_UPDATE), repair)
+        assertEquals(UserRuleImportAction(true, "导入更新", CentralUserRuleSyncState.DIFFERENT), different)
+        assertEquals(UserRuleImportAction(true, "导入", null), sameNameOtherProtocol)
+        assertEquals(
+            "协议内容已同步 · 原文件 SHA-256 aaaaaaaaaaaa",
+            userConfigurationSourceSafeSummary(ArtifactType.RULE, rule, synced.state),
+        )
+    }
+
+    /**
      * 场景：Cursor 用户级来源与中央 ACTIVE 内容一致，而 Codex 同名来源内容不同。
      * 预期：一致来源显示“已同步”并禁用，差异来源保留操作且明确显示“导入更新”；没有中央状态的
      * 新来源仍显示普通“导入”，不能因为状态快照缺项被误判为已同步。
@@ -164,4 +238,10 @@ class UserConfigurationLibraryDialogTest {
         ),
         recognitionReason = "测试用户级 MCP 来源",
     )
+
+    /** 为来源构造精确路径绑定的用户级 Rule 协议状态，避免测试按同名误判其它 Codex 协议文件。 */
+    private fun ruleTarget(
+        state: CentralUserRuleSyncState,
+        source: UserConfigurationArtifact,
+    ): CentralUserRuleSyncTarget = CentralUserRuleSyncTarget(state, source.path)
 }

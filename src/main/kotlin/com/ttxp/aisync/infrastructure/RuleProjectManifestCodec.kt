@@ -11,7 +11,7 @@ import java.nio.file.Path
 import java.security.MessageDigest
 
 /**
- * 编解码项目 `.ai-sync-tool/rule-manifest.json`。
+ * 编解码项目级 Rule 所有权清单。
  *
  * manifest 只记录部署身份和 Hash，不保存 Rule 正文。当前开发版只有 schema v1：受管区块与外置
  * Guidance 统一使用 [RuleManifestEntry.targetFileHash] 表示目标正文身份，不保留重复的历史字段。
@@ -19,11 +19,33 @@ import java.security.MessageDigest
  */
 class RuleProjectManifestCodec(
     private val objectMapper: ObjectMapper = ObjectMapper().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS),
+    private val stateRoot: Path? = null,
 ) {
-    /** 返回固定项目内 manifest 路径；最终项目边界仍由调用方安全路径工具复核。 */
+    /**
+     * 返回指定项目的 manifest 路径。
+     *
+     * 生产服务注入应用数据状态根后按稳定项目 ID 隔离；`stateRoot=null` 只供尚未注入路径的底层单元
+     * 测试使用旧项目内路径，避免测试访问开发机真实应用数据。生产 `createDefault()` 禁止使用该回退。
+     */
+    fun path(projectId: String, projectRoot: Path): Path {
+        val configuredRoot = stateRoot?.toAbsolutePath()?.normalize()
+            ?: return path(projectRoot)
+        require(SAFE_PROJECT_ID.matches(projectId)) { "Rule manifest 项目 ID 包含不安全字符：$projectId" }
+        return configuredRoot.resolve(projectId).resolve(MANIFEST_FILE_NAME).toAbsolutePath().normalize()
+    }
+
+    /** 测试兼容入口：返回项目内旧路径；生产服务应使用 [path] 的项目 ID 重载。 */
     fun path(projectRoot: Path): Path = projectRoot.resolve(MANIFEST_RELATIVE_PATH).toAbsolutePath().normalize()
 
     /** 文件不存在时返回空 manifest；存在但无效时抛出并阻断规划。 */
+    fun read(projectId: String, projectRoot: Path): RuleProjectManifest {
+        val path = path(projectId, projectRoot)
+        if (!Files.exists(path)) return RuleProjectManifest.EMPTY
+        require(Files.isRegularFile(path)) { "Rule manifest 不是普通文件：$path" }
+        return decode(Files.readAllBytes(path))
+    }
+
+    /** 测试兼容入口：读取项目内旧路径；生产服务应使用带项目 ID 的重载。 */
     fun read(projectRoot: Path): RuleProjectManifest {
         val path = path(projectRoot)
         if (!Files.exists(path)) return RuleProjectManifest.EMPTY
@@ -35,9 +57,14 @@ class RuleProjectManifestCodec(
     fun decode(bytes: ByteArray): RuleProjectManifest {
         val root = runCatching { objectMapper.readTree(bytes) }
             .getOrElse { error -> throw IllegalArgumentException("Rule manifest JSON 无效", error) }
+        require(root.isObject) { "Rule manifest 顶层必须是 JSON 对象" }
         val schemaVersion = root.path("schemaVersion").asInt()
-        require(root.isObject && schemaVersion == SCHEMA_VERSION) {
-            "不支持的 Rule manifest 版本"
+        if (schemaVersion != SCHEMA_VERSION) {
+            /*
+             * 版本不兼容与字段损坏必须使用不同异常类型。规划器只允许前者进入“备份并重建”授权，
+             * 路径越界、Hash 无效等内容损坏仍保持硬阻断，避免把安全校验失败误当成普通升级。
+             */
+            throw UnsupportedRuleManifestVersionException(schemaVersion, SCHEMA_VERSION)
         }
         val containers = root.path("containers")
         require(containers.isArray) { "Rule manifest containers 必须是数组" }
@@ -141,11 +168,27 @@ class RuleProjectManifestCodec(
         .digest(bytes).joinToString("") { "%02x".format(it) }
 
     companion object {
+        const val MANIFEST_FILE_NAME: String = "manifest.json"
         const val MANIFEST_RELATIVE_PATH: String = ".ai-sync-tool/rule-manifest.json"
         private const val SCHEMA_VERSION: Int = 1
         private val SHA_256 = Regex("[a-f0-9]{64}")
+        private val SAFE_PROJECT_ID = Regex("[A-Za-z0-9._-]+")
     }
 }
+
+/**
+ * 表示项目 Rule manifest 的 schema 版本无法由当前程序读取。
+ *
+ * 该异常只证明版本不兼容，不证明旧清单内容安全或可迁移。规划层可以在保留旧文件 Hash、展示风险并
+ * 获得用户明确授权后，从当前有效订阅重建新清单；不得用它放宽 JSON、路径或 Hash 的其它校验。
+ *
+ * @property actualVersion 文件声明的版本；缺失或非数值字段按 Jackson 的安全默认值记为 `0`。
+ * @property supportedVersion 当前程序唯一可写入的版本。
+ */
+class UnsupportedRuleManifestVersionException(
+    val actualVersion: Int,
+    val supportedVersion: Int,
+) : IllegalArgumentException("不支持的 Rule manifest 版本：当前 $actualVersion，程序支持 $supportedVersion")
 
 /** 项目 Rule 部署清单；空实例表示项目从未由新版协议管理。 */
 data class RuleProjectManifest(val containers: List<RuleManifestContainer>) {

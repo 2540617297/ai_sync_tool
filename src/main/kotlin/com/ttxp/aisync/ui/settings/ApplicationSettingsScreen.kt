@@ -12,8 +12,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -21,6 +23,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -34,6 +38,8 @@ import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipAnchorPosition
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.PriorityHigh
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -45,6 +51,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -72,6 +80,7 @@ import com.ttxp.aisync.infrastructure.AppPaths
 import com.ttxp.aisync.infrastructure.ApplicationSettingsStore
 import com.ttxp.aisync.ui.theme.AppTextSize
 import com.ttxp.aisync.ui.update.ApplicationUpdatePanel
+import com.ttxp.aisync.ui.update.shouldNotifyApplicationUpdate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -103,6 +112,8 @@ private val SettingsWarningText = Color(0xFF9A5B0A)
  * @param updateResult 当前进程共享的最近一次启动或手动更新检查结果。
  * @param isUpdateChecking 是否已有更新检查正在执行，用于禁用重复请求。
  * @param onUpdateCheckRequested 用户主动重新检查时的根组件回调。
+ * @param isIgnoringUpdate 是否正在原子保存被忽略版本，用于防止重复操作。
+ * @param onUpdateIndicatorClicked 用户点击标题感叹号时打开共享更新日志弹窗的回调。
  * @param isActive 设置页当前是否为可见一级页面。页面被保留但隐藏时必须释放非业务浮层状态，避免
  * 窗口级 Popup 在 0×0 页面之外继续参与命中测试。
  * @param onSettingsChanged 外观、数据根或 Skill 目标策略保存成功后的根状态回调。
@@ -118,6 +129,8 @@ fun ApplicationSettingsScreen(
     updateResult: ApplicationUpdateCheckResult?,
     isUpdateChecking: Boolean,
     onUpdateCheckRequested: () -> Unit,
+    isIgnoringUpdate: Boolean,
+    onUpdateIndicatorClicked: () -> Unit,
     isActive: Boolean = true,
     onSettingsChanged: (ApplicationSettings) -> Unit,
     onExitRequested: () -> Unit,
@@ -126,8 +139,10 @@ fun ApplicationSettingsScreen(
     var dataDirectory by remember { mutableStateOf(settings.dataDirectory ?: AppPaths.dataDirectory()) }
     var codexSkillDirectory by remember { mutableStateOf(settings.codexSkillDirectory) }
     var cursorSkillDirectory by remember { mutableStateOf(settings.cursorSkillDirectory) }
-    // Codex Rule 是当前唯一允许修改的 Rule 根；其它工具和三端 MCP 路径只展示标准协议值。
+    // 项目级 Rule 只有 Codex Guidance 根可修改；Cursor 另开放用户级插件末级名称而非任意路径。
     var codexRuleDirectory by remember { mutableStateOf(settings.codexRuleDirectory) }
+    // Cursor 用户级 Rule 允许修改固定父目录下的插件名；实际路径仍由应用层协议安全拼接。
+    var cursorUserRulePluginName by remember { mutableStateOf(settings.cursorUserRulePluginName) }
     // 代理地址属于显式保存草稿；空白表示不强制代理，后续请求自动尝试环境变量和系统代理。
     var proxyUrl by remember { mutableStateOf(settings.proxyUrl.orEmpty()) }
     var proxyTipsExpanded by remember { mutableStateOf(false) }
@@ -254,6 +269,7 @@ fun ApplicationSettingsScreen(
         codexSkillDirectory = codexSkillDirectory,
         cursorSkillDirectory = cursorSkillDirectory,
         codexRuleDirectory = codexRuleDirectory,
+        cursorUserRulePluginName = cursorUserRulePluginName,
         proxyUrl = proxyUrl.trim().ifEmpty { null },
         textScalePercent = textScalePercent,
         colorPreset = colorPreset,
@@ -358,19 +374,19 @@ fun ApplicationSettingsScreen(
                 .onSuccess { result ->
                     val removalAuditCount = result.mcpRemovalAuditCount + result.skillRemovalAuditCount
                     val userConfigurationSyncAuditCount =
-                        result.userSkillSyncAuditCount + result.userMcpSyncAuditCount
+                        result.userSkillSyncAuditCount + result.userMcpSyncAuditCount + result.userRuleSyncAuditCount
                     statusMessage = buildString {
                         if (result.request.mode == ApplicationHistoryCleanupMode.ALL_BACKUPS) {
                             append("已清空 ${result.backupBatchCount} 个可安全删除的备份批次；")
                             append(
-                                "保留 ${result.syncJobCount} 个项目同步作业、$userConfigurationSyncAuditCount 条用户级 Skill/MCP 同步审计" +
+                                "保留 ${result.syncJobCount} 个项目同步作业、$userConfigurationSyncAuditCount 条用户级 Skill/MCP/Rule 同步审计" +
                                     "和 $removalAuditCount 条移除审计，",
                             )
                             append("并撤销其备份文件夹及历史回滚资格；")
                         } else {
                             append("已清空 ${result.syncJobCount} 个同步作业、${result.syncExecutionCount} 条逐项操作日志、")
                             append(
-                                "$userConfigurationSyncAuditCount 条用户级 Skill/MCP 同步审计、$removalAuditCount 条移除审计" +
+                                "$userConfigurationSyncAuditCount 条用户级 Skill/MCP/Rule 同步审计、$removalAuditCount 条移除审计" +
                                     "和 ${result.backupBatchCount} 个备份批次；",
                             )
                         }
@@ -393,6 +409,53 @@ fun ApplicationSettingsScreen(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        val shouldNotifyUpdate = shouldNotifyApplicationUpdate(
+            result = updateResult,
+            ignoredVersion = settings.ignoredApplicationUpdateVersion,
+        )
+        SettingsSection(
+            title = "应用更新",
+            description = "应用启动时后台检查公开 GitHub 仓库的最新正式版本；也可手动重试并打开 MSI 下载或发布页。",
+            titleAction = if (shouldNotifyUpdate) {
+                {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .semantics {
+                                contentDescription = "发现新版本，点击查看更新日志"
+                            }
+                            .clickable(onClick = onUpdateIndicatorClicked),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Surface(
+                            modifier = Modifier.size(18.dp),
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ) {
+                            // 图标按自身几何中心绘制，避免文本“!”的字体基线让圆点看起来偏离标题中线。
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Outlined.PriorityHigh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                null
+            },
+        ) {
+            ApplicationUpdatePanel(
+                service = updateService,
+                result = updateResult,
+                isChecking = isUpdateChecking,
+                onCheckRequested = onUpdateCheckRequested,
+            )
+        }
+
         SettingsSection(
             title = "存储位置",
             description = "应用数据目录可选择下次启动使用的文件夹；其它位置展示当前进程实际使用的路径。切换不会迁移或删除旧数据。",
@@ -448,7 +511,7 @@ fun ApplicationSettingsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "更多存储位置（7）",
+                    "更多存储位置（8）",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -472,6 +535,24 @@ fun ApplicationSettingsScreen(
                     value = AppPaths.databasePath().toString(),
                     isOpening = openingStorageLocation == DiagnosticStorageLocation.DATABASE_FILE,
                     onOpen = { openStorageLocation(DiagnosticStorageLocation.DATABASE_FILE, "SQLite 数据库") },
+                )
+                StoragePathRow(
+                    label = "用户级 Rule 状态",
+                    supportingText = "Codex 用户清单与 Cursor ownership；不包含宿主实际加载的 Rule 正文。",
+                    value = AppPaths.userRuleStateDirectory().toString(),
+                    isOpening = openingStorageLocation == DiagnosticStorageLocation.USER_RULE_STATE_DIRECTORY,
+                    onOpen = {
+                        openStorageLocation(DiagnosticStorageLocation.USER_RULE_STATE_DIRECTORY, "用户级 Rule 状态")
+                    },
+                )
+                StoragePathRow(
+                    label = "项目级 Rule 状态",
+                    supportingText = "按稳定项目 ID 隔离 manifest；项目 Rule、Guidance 和 AGENTS.md 正文仍位于项目目录。",
+                    value = AppPaths.projectRuleStateDirectory().toString(),
+                    isOpening = openingStorageLocation == DiagnosticStorageLocation.PROJECT_RULE_STATE_DIRECTORY,
+                    onOpen = {
+                        openStorageLocation(DiagnosticStorageLocation.PROJECT_RULE_STATE_DIRECTORY, "项目级 Rule 状态")
+                    },
                 )
                 StoragePathRow(
                     label = "中央 Skill 目录",
@@ -674,21 +755,9 @@ fun ApplicationSettingsScreen(
                     Text("仅支持不含用户名和密码的 http://主机:端口；HTTPS 目标通过 CONNECT 隧道访问。")
                 },
                 singleLine = true,
-                enabled = !isSaving,
+                enabled = !isSaving && !isIgnoringUpdate,
             )
             if (proxyTipsExpanded) ProxyTipsPanel()
-        }
-
-        SettingsSection(
-            title = "应用更新",
-            description = "应用启动时后台检查公开 GitHub 仓库的最新正式版本；也可手动重试并打开 MSI 下载或发布页。",
-        ) {
-            ApplicationUpdatePanel(
-                service = updateService,
-                result = updateResult,
-                isChecking = isUpdateChecking,
-                onCheckRequested = onUpdateCheckRequested,
-            )
         }
 
         SettingsSection(
@@ -754,7 +823,7 @@ fun ApplicationSettingsScreen(
 
         SettingsSection(
             title = "Rule 目标目录",
-            description = "Codex Guidance 目录可按项目相对路径设置；Cursor 与 Claude Code 使用固定的模块化 Rule 标准目录。",
+            description = "项目级目标与当前用户目标相互独立；可编辑项保存后按提示重启生效。",
             titleAction = if (isActive) {
                 {
                     SettingsTipsButton(
@@ -768,28 +837,54 @@ fun ApplicationSettingsScreen(
             },
         ) {
             if (ruleTipsExpanded) RuleCompatibilityTipsPanel()
-            ConfigurationPathRow(
-                label = "Codex",
+            RuleTargetGroupHeader(
+                title = "项目级目标",
+                description = "中央 Rule 同步到具体项目时使用的路径。",
+            )
+            RuleTargetConfigurationRow(
+                tool = "Codex",
                 value = codexRuleDirectory,
-                supportingText = "可编辑项目相对目录；新 Rule 将写入 <目录>/<rule-name>.md，并在项目 AGENTS.md 中维护受管引用。既有订阅不会被静默搬移。",
+                targetDescription = "<目录>/<rule-name>.md；同时在项目 AGENTS.md 中维护受管引用。既有订阅保持原路径。",
                 editable = true,
-                enabled = !isSaving,
+                inputLabel = "Guidance 项目相对目录",
+                enabled = !isSaving && !isIgnoringUpdate,
                 onValueChange = { value ->
                     codexRuleDirectory = value
                     statusMessage = null
                     errorMessage = null
                 },
             )
-            ConfigurationPathRow(
-                label = "Cursor",
+            RuleTargetConfigurationRow(
+                tool = "Cursor",
                 value = ".cursor/rules/<rule-name>.mdc",
-                supportingText = "固定项目级 MDC 目录，不支持从设置页更改。",
+                targetDescription = "固定项目级 MDC 目录。",
             )
-            ConfigurationPathRow(
-                label = "Claude Code",
+            RuleTargetConfigurationRow(
+                tool = "Claude Code",
                 value = ".claude/rules/<rule-name>.md",
-                supportingText = "固定项目级 Rule 目录；Claude Code 会递归发现其中的 Markdown。",
+                targetDescription = "固定模块化 Rule 目录；Claude Code 会递归发现 Markdown。",
             )
+            HorizontalDivider(color = SettingsBorder.copy(alpha = 0.8f))
+            RuleTargetGroupHeader(
+                title = "当前用户目标",
+                description = "同步中心选择“当前用户”时使用；这是一次性投放，不创建长期订阅。",
+            )
+            RuleTargetConfigurationRow(
+                tool = "Cursor 插件",
+                value = cursorUserRulePluginName,
+                targetDescription = "固定父目录 ~/.cursor/plugins/local/；只允许小写字母、数字和单个短横线。旧插件不会迁移或删除。",
+                editable = true,
+                inputLabel = "插件名称",
+                valuePrefix = "~/.cursor/plugins/local/",
+                valueSuffix = "/",
+                enabled = !isSaving && !isIgnoringUpdate,
+                onValueChange = { value ->
+                    cursorUserRulePluginName = value
+                    statusMessage = null
+                    errorMessage = null
+                },
+            )
+            UserRuleSyncExplanationPanel(cursorUserRulePluginName)
         }
 
         SettingsSection(
@@ -929,10 +1024,11 @@ fun ApplicationSettingsScreen(
                     val targetStrategyChanged =
                         requested.codexSkillDirectory != AppPaths.codexSkillDirectory() ||
                             requested.cursorSkillDirectory != AppPaths.cursorSkillDirectory() ||
-                            requested.codexRuleDirectory != AppPaths.codexRuleDirectory()
+                            requested.codexRuleDirectory != AppPaths.codexRuleDirectory() ||
+                            requested.cursorUserRulePluginName != AppPaths.cursorUserRulePluginName()
                     if (dataDirectoryChanged || targetStrategyChanged) pendingSave = requested else save(requested)
                 },
-                enabled = !isSaving,
+                enabled = !isSaving && !isIgnoringUpdate,
             ) {
                 Text(if (isSaving) "保存中…" else "保存设置")
             }
@@ -946,8 +1042,10 @@ fun ApplicationSettingsScreen(
             requested.codexSkillDirectory != AppPaths.codexSkillDirectory() ||
                 requested.cursorSkillDirectory != AppPaths.cursorSkillDirectory()
         val changesCodexRuleTarget = requested.codexRuleDirectory != AppPaths.codexRuleDirectory()
+        val changesCursorUserRulePlugin =
+            requested.cursorUserRulePluginName != AppPaths.cursorUserRulePluginName()
         AlertDialog(
-            onDismissRequest = { if (!isSaving) pendingSave = null },
+            onDismissRequest = { if (!isSaving && !isIgnoringUpdate) pendingSave = null },
             title = { Text("确认保存并重启") },
             text = {
                 Text(
@@ -962,6 +1060,10 @@ fun ApplicationSettingsScreen(
                         if (changesCodexRuleTarget) {
                             append("Codex Rule 目录将改为 ${requested.codexRuleDirectory}；只影响新建目标，既有订阅保持原路径。")
                         }
+                        if (changesCursorUserRulePlugin) {
+                            append("Cursor 用户级 Rule 插件将改为 ~/.cursor/plugins/local/${requested.cursorUserRulePluginName}/。")
+                            append("旧插件目录不会迁移或删除；重启后的发现和同步只使用新名称。")
+                        }
                         append("保存成功后应用必须关闭。请确认当前没有同步、刷新或导入任务正在执行。")
                     },
                 )
@@ -972,11 +1074,14 @@ fun ApplicationSettingsScreen(
                         pendingSave = null
                         save(requested)
                     },
-                    enabled = !isSaving,
+                    enabled = !isSaving && !isIgnoringUpdate,
                 ) { Text("保存并准备重启") }
             },
             dismissButton = {
-                TextButton(onClick = { pendingSave = null }, enabled = !isSaving) { Text("取消") }
+                TextButton(
+                    onClick = { pendingSave = null },
+                    enabled = !isSaving && !isIgnoringUpdate,
+                ) { Text("取消") }
             },
         )
     }
@@ -984,7 +1089,7 @@ fun ApplicationSettingsScreen(
     historyCleanupPreview?.let { preview ->
         val removalAuditCount = preview.mcpRemovalAuditCount + preview.skillRemovalAuditCount
         val userConfigurationSyncAuditCount =
-            preview.userSkillSyncAuditCount + preview.userMcpSyncAuditCount
+            preview.userSkillSyncAuditCount + preview.userMcpSyncAuditCount + preview.userRuleSyncAuditCount
         val cleanupScopeLabel = when (preview.request.mode) {
             ApplicationHistoryCleanupMode.BEFORE_DAYS -> "${preview.request.retentionDays} 天前"
             ApplicationHistoryCleanupMode.ALL_HISTORY -> "全部已完成历史"
@@ -1014,13 +1119,13 @@ fun ApplicationSettingsScreen(
                         lines = if (preview.request.mode == ApplicationHistoryCleanupMode.ALL_BACKUPS) {
                             listOf(
                                 "${preview.backupBatchCount} 个备份批次",
-                                "${preview.syncJobCount} 个项目同步作业、$userConfigurationSyncAuditCount 条用户级 Skill/MCP 同步审计、" +
+                                "${preview.syncJobCount} 个项目同步作业、$userConfigurationSyncAuditCount 条用户级 Skill/MCP/Rule 同步审计、" +
                                     "$removalAuditCount 条移除审计的恢复入口",
                             )
                         } else {
                             listOf(
                                 "${preview.syncJobCount} 个同步作业 · ${preview.syncExecutionCount} 条逐项日志",
-                                "$userConfigurationSyncAuditCount 条用户级 Skill/MCP 同步审计",
+                                "$userConfigurationSyncAuditCount 条用户级 Skill/MCP/Rule 同步审计",
                                 "$removalAuditCount 条 Skill/MCP 移除审计",
                                 "${preview.backupBatchCount} 个独占备份批次",
                             )
@@ -1090,6 +1195,9 @@ fun ApplicationSettingsScreen(
                         }
                         if (result.settings.codexRuleDirectory != AppPaths.codexRuleDirectory()) {
                             append("新建 Codex Rule 将使用 ${result.settings.codexRuleDirectory}；既有订阅路径保持不变。")
+                        }
+                        if (result.settings.cursorUserRulePluginName != AppPaths.cursorUserRulePluginName()) {
+                            append("Cursor 用户级 Rule 将使用 ~/.cursor/plugins/local/${result.settings.cursorUserRulePluginName}/；旧插件目录保持不变。")
                         }
                         append("应用现在需要关闭；请重新打开以使用新设置。")
                     },
@@ -1390,12 +1498,227 @@ private fun SkillCompatibilityTipsPanel() {
     )
 }
 
-/** Rule 设置区的共享入口与工具专属格式说明。 */
+/** Rule 目标设置内部的分组标题，把项目级配置与当前用户协议从视觉和语义上分开。 */
+@Composable
+private fun RuleTargetGroupHeader(title: String, description: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Text(
+            description,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/**
+ * Rule 目标的统一横向配置行。
+ *
+ * 工具、目标和协议说明分别占用稳定列，避免旧版“工具在左、长路径漂到最右、说明另起一行”造成
+ * 视线往返。可编辑行只维护 Compose 草稿，保存、路径校验和重启语义仍由设置应用服务负责。
+ *
+ * @param tool 工具或配置对象名称。
+ * @param value 只读目标路径或可编辑名称草稿。
+ * @param targetDescription 写入形态、固定边界或兼容说明。
+ * @param editable 是否展示输入框；只读目标显示等宽路径表面。
+ * @param inputLabel 可编辑输入框的准确字段标签，不复用项目目录文案。
+ * @param valuePrefix 可编辑值在最终路径中的固定前缀，只用于预览，不进入草稿。
+ * @param valueSuffix 可编辑值在最终路径中的固定后缀，只用于预览，不进入草稿。
+ * @param enabled 保存或其它设置写入期间是否允许编辑。
+ * @param onValueChange 草稿更新回调；可编辑行必须提供。
+ */
+@Composable
+private fun RuleTargetConfigurationRow(
+    tool: String,
+    value: String,
+    targetDescription: String,
+    editable: Boolean = false,
+    inputLabel: String = "目标",
+    valuePrefix: String = "",
+    valueSuffix: String = "",
+    enabled: Boolean = true,
+    onValueChange: ((String) -> Unit)? = null,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.24f),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, SettingsBorder.copy(alpha = 0.85f)),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.width(112.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(tool, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Surface(
+                    color = if (editable) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text(
+                        if (editable) "可编辑" else "固定协议",
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (editable) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier.weight(0.9f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (editable) {
+                    requireNotNull(onValueChange) { "可编辑 Rule 目标必须提供更新回调" }
+                    OutlinedTextField(
+                        value = value,
+                        onValueChange = onValueChange,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(inputLabel) },
+                        singleLine = true,
+                        enabled = enabled,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    )
+                    if (valuePrefix.isNotEmpty() || valueSuffix.isNotEmpty()) {
+                        SelectionContainer {
+                            Text(
+                                "$valuePrefix$value$valueSuffix",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                } else {
+                    SelectionContainer {
+                        Text(
+                            value,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
+            Text(
+                targetDescription,
+                modifier = Modifier.weight(1.25f),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/**
+ * Rule 设置区默认可见的用户级同步说明。
+ *
+ * 面板只展示固定产品语义，不读取用户目录，也不根据 CLI 是否安装猜测加载状态。三端使用对齐表格，
+ * 便于横向比较真实路径与生效条件；Cursor 路径实时反映上方插件名称草稿。
+ *
+ * @param cursorUserRulePluginName 当前设置草稿中的插件名；仅用于展示固定父目录下的最终目标预览。
+ */
+@Composable
+private fun UserRuleSyncExplanationPanel(cursorUserRulePluginName: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.18f),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, SettingsBorder.copy(alpha = 0.8f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                "中央 ACTIVE Rule 按目标工具独立渲染；确认执行后才会备份、安全写入并记录操作日志。" +
+                    "Codex 用户清单与 Cursor ownership 统一保存在 <应用数据目录>/state/user-rules/，" +
+                    "项目 manifest 按项目 ID 保存在 <应用数据目录>/state/project-rules/；" +
+                    "宿主和项目目录不再生成应用私有的 .ai-sync-tool 文件夹。",
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            HorizontalDivider(color = SettingsBorder.copy(alpha = 0.8f))
+            UserRuleProtocolTipRow(
+                tool = "Codex",
+                path = "~/.codex/guidance/<rule-name>.md",
+                detail = "维护当前生效的 AGENTS 引用；通常从新任务开始使用最新规则。",
+            )
+            HorizontalDivider(color = SettingsBorder.copy(alpha = 0.65f))
+            UserRuleProtocolTipRow(
+                tool = "Cursor",
+                path = "~/.cursor/plugins/local/$cursorUserRulePluginName/",
+                detail = "本地插件 rules/*.mdc；不修改云端 User Rules，更新后可能需要 Reload Window。",
+            )
+            HorizontalDivider(color = SettingsBorder.copy(alpha = 0.65f))
+            UserRuleProtocolTipRow(
+                tool = "Claude Code",
+                path = "~/.claude/rules/<rule-name>.md",
+                detail = "模块化用户规则目录；不会整体覆盖 ~/.claude/CLAUDE.md。",
+            )
+            Surface(color = SettingsWarningBackground, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    "中央 Rule 更新后，需要回到同步中心重新选择“当前用户”并确认执行。",
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SettingsWarningText,
+                )
+            }
+        }
+    }
+}
+
+/** 用户级 Rule 单个宿主的对齐协议行。 */
+@Composable
+private fun UserRuleProtocolTipRow(tool: String, path: String, detail: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            tool,
+            modifier = Modifier.width(112.dp),
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+        )
+        SelectionContainer {
+            Text(
+                path,
+                modifier = Modifier.width(380.dp),
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        Text(
+            detail,
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** Rule 设置区的项目级共享入口、工具专属格式和用户级边界说明。 */
 @Composable
 private fun RuleCompatibilityTipsPanel() {
     CompatibilityTipsPanel(
-        title = "哪些 Rule 可以直接共用？",
-        summary = "只有 AGENTS.md 能被 Codex 与 Cursor 原生共同读取；其它模块化 Rule 格式均为工具专属。",
+        title = "项目级与用户级 Rule 如何区分？",
+        summary = "中央 Rule 可以投放到三端，但每个宿主使用自己的物理协议；路径相似不代表可以直接复制或共享加载状态。",
         tips = listOf(
             CompatibilityTip(
                 path = "AGENTS.md",
@@ -1421,6 +1744,8 @@ private fun RuleCompatibilityTipsPanel() {
         notes = listOf(
             "本工具的 Codex Guidance 正文通过 AGENTS.md 受管引用加载；自定义 Guidance 目录本身不是新的跨工具标准。",
             "中央可组合 Rule 会按目标工具分别渲染，原始工具专属字段无法无损转换时必须提示或阻断。",
+            "Cursor 用户级目标是固定父目录下由设置选名的专属本地插件，不是云端 Customize User Rules；应用不会访问 Cursor 内部数据库或未公开云端接口。",
+            "同步中心的“当前用户”是一次性安全投放，不等同于项目订阅；后续中央 Revision 变化需要重新生成并确认计划。",
         ),
     )
 }

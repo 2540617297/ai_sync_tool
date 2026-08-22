@@ -5,6 +5,7 @@ import com.ttxp.aisync.domain.ApplicationSettingsUpdateResult
 import com.ttxp.aisync.domain.CodexSkillDirectory
 import com.ttxp.aisync.domain.CodexRuleDirectoryPolicy
 import com.ttxp.aisync.domain.CursorSkillDirectory
+import com.ttxp.aisync.domain.CursorUserRulePluginNamePolicy
 import com.ttxp.aisync.domain.NetworkProxyPolicy
 import com.ttxp.aisync.domain.TextScalePolicy
 import com.ttxp.aisync.infrastructure.AppPaths
@@ -76,6 +77,8 @@ class ApplicationSettingsService(
         val codexSkillDirectoryChanged = previous.codexSkillDirectory != normalized.codexSkillDirectory
         val cursorSkillDirectoryChanged = previous.cursorSkillDirectory != normalized.cursorSkillDirectory
         val codexRuleDirectoryChanged = previous.codexRuleDirectory != normalized.codexRuleDirectory
+        val cursorUserRulePluginNameChanged =
+            previous.cursorUserRulePluginName != normalized.cursorUserRulePluginName
 
         val copiedSkills = if (skillDirectoryChanged) {
             copySkillWorkingDirectories(currentSkillRoot, nextSkillRoot)
@@ -110,7 +113,8 @@ class ApplicationSettingsService(
             settings = normalized,
             restartRequired =
                 dataDirectoryChanged || skillDirectoryChanged ||
-                    codexSkillDirectoryChanged || cursorSkillDirectoryChanged || codexRuleDirectoryChanged,
+                    codexSkillDirectoryChanged || cursorSkillDirectoryChanged || codexRuleDirectoryChanged ||
+                    cursorUserRulePluginNameChanged,
             copiedSkillCount = copiedSkills,
             retargetedCodexSkillSubscriptionCount = retargetedSubscriptions.codex,
             retargetedCursorSkillSubscriptionCount = retargetedSubscriptions.cursor,
@@ -134,6 +138,10 @@ class ApplicationSettingsService(
             skillWorkingDirectory = normalizeOptional(settings.skillWorkingDirectory, "中央 Skill 目录"),
             // Rule 目录是项目相对路径，不参与本机目录存在性检查；只做严格语法与越界防护。
             codexRuleDirectory = CodexRuleDirectoryPolicy.normalize(settings.codexRuleDirectory),
+            // Cursor 用户 Rule 只允许改变固定父目录下的安全末级名称，不能借设置扩大写入边界。
+            cursorUserRulePluginName = CursorUserRulePluginNamePolicy.normalize(
+                settings.cursorUserRulePluginName,
+            ),
             // 代理不需要重启，但必须与目录、外观一起通过同一次原子设置写入保存。
             proxyUrl = NetworkProxyPolicy.normalize(settings.proxyUrl),
         )

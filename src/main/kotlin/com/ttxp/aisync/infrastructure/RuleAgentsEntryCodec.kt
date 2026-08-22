@@ -142,6 +142,54 @@ class RuleAgentsEntryCodec(
     }
 
     /**
+     * 规划删除一个由 manifest 精确证明的 Codex Rule 辅助入口。
+     *
+     * 删除协议不使用标题、概要或相似路径做模糊匹配：只有上次 Revision 渲染出的完整 Markdown 在
+     * `AGENTS.md` 中唯一命中时才删除；入口已经完全不存在时保持幂等。如果相同引用仍以人工改写形式
+     * 存在，或完整条目重复出现，则返回 [RuleAgentsMutationType.PRESERVE_MANUAL]，由上层阻断整个
+     * Guidance Bundle 删除，避免留下悬空引用或误删项目自有说明。
+     *
+     * @param agentsText 当前完整 `AGENTS.md` 文本；文件不存在时传空字符串。
+     * @param previous manifest 中 `agentsEntryHash` 对应的历史确定性入口，不可为空。
+     * @return 删除后的完整文本及安全提示；本方法只计算内存快照，不写项目文件。
+     */
+    fun planRemoval(
+        agentsText: String,
+        previous: EncodedRuleAgentsEntry,
+    ): PlannedRuleAgentsMutation {
+        val candidates = listOf(
+            previous.markdown,
+            previous.markdown.replace("\n", "\r\n"),
+        ).distinct().flatMap { markdown -> exactOffsets(agentsText, markdown).map { it to markdown } }
+        if (candidates.size == 1) {
+            val (offset, markdown) = candidates.single()
+            return PlannedRuleAgentsMutation(
+                RuleAgentsMutationType.REMOVE,
+                agentsText.removeRange(offset, offset + markdown.length),
+            )
+        }
+        if (candidates.size > 1) {
+            return PlannedRuleAgentsMutation(
+                RuleAgentsMutationType.PRESERVE_MANUAL,
+                agentsText,
+                "AGENTS 中存在多份同一受管入口，删除操作拒绝猜测目标。",
+            )
+        }
+        if (agentsText.contains(previous.referencePath)) {
+            return PlannedRuleAgentsMutation(
+                RuleAgentsMutationType.PRESERVE_MANUAL,
+                agentsText,
+                "AGENTS 中的 Rule 引用已被人工改写，删除操作拒绝留下悬空引用。",
+            )
+        }
+        return PlannedRuleAgentsMutation(
+            RuleAgentsMutationType.NO_CHANGE,
+            agentsText,
+            "AGENTS 中的受管入口已不存在，本次只移除 Guidance 与 manifest 身份。",
+        )
+    }
+
+    /**
      * 当 manifest 中的入口 Hash 与当前中央入口一致时，仍复核 `AGENTS.md` 现场。
      *
      * 逻辑 Hash 相同只说明中央路由字段没有改版，不能证明用户文件中的 Markdown ref 仍存在。
@@ -197,11 +245,20 @@ class RuleAgentsEntryCodec(
             )
         }
 
-        if (discover(agentsText, desired) != RuleAgentsEntryDiscovery.MISSING) {
+        // 旧版本或人工排版可能保留了同一标题与概要，却改变了标题层级，并把 REQUIRED 提示和 ref
+        // 一并删掉。manifest 的逻辑 Hash 已证明当前订阅身份未变化时，可以用“相邻且唯一”的标题/概要
+        // 定位该受管入口；修复仅追加中央要求的缺失后缀，保留现场标题层级，避免覆盖无关排版选择。
+        val managedCoreMatches = incompleteManagedCoreMatches(agentsText, desired)
+        if (managedCoreMatches.size == 1) {
+            val match = managedCoreMatches.single()
             return PlannedRuleAgentsMutation(
-                RuleAgentsMutationType.PRESERVE_MANUAL,
-                agentsText,
-                "AGENTS 中仍存在同一 ref 或无法唯一定位的入口，普通同步保留人工现场。",
+                RuleAgentsMutationType.REPLACE,
+                agentsText.replaceRange(
+                    match.offset,
+                    match.offset + match.matchedCore.length,
+                    match.matchedCore + match.missingSuffix,
+                ),
+                "检测到已订阅的 AGENTS Rule 仅剩标题和简介，本次同步将原位补齐读取提示与 ref。",
             )
         }
 
@@ -212,11 +269,62 @@ class RuleAgentsEntryCodec(
             agentsText.endsWith(lineBreak) -> lineBreak
             else -> lineBreak + lineBreak
         }
+        val discovery = discover(agentsText, desired)
+        if (discovery != RuleAgentsEntryDiscovery.MISSING) {
+            // manifest 已证明订阅身份且 ref 在前置分支中确认完全不存在，但标题/概要现场无法安全原位
+            // 替换。生成“保留人工内容 + 文件尾追加”的确定性目标，让 UI 要求逐卡授权后再执行；
+            // 独立变化类型会阻止执行器把它误当作普通黄色修复。
+            return PlannedRuleAgentsMutation(
+                RuleAgentsMutationType.APPEND_AFTER_MANUAL,
+                agentsText + separator + desired.markdown.replace("\n", lineBreak),
+                "AGENTS 中存在已被人工改写的疑似入口且 ref 已缺失；确认后将保留现有内容，并在文件末尾追加完整中央入口。",
+            )
+        }
         return PlannedRuleAgentsMutation(
             RuleAgentsMutationType.APPEND,
             agentsText + separator + desired.markdown.replace("\n", lineBreak),
             "检测到已订阅的 AGENTS Rule 引用整体缺失，本次同步将重新补齐。",
         )
+    }
+
+    /**
+     * 查找只剩标题与概要的唯一受管入口，并计算应该追加的中央后缀。
+     *
+     * 仅枚举产品支持的一至三级标题，且要求标题和概要连续、命中位于完整行边界；这样不会因为文件中
+     * 分散出现同名词和相同概要而误接管人工内容。调用方只会在 manifest Hash 与中央入口一致时使用
+     * 该结果，因此这里允许标题层级与中央不同，但不会模糊匹配标题或概要文本。
+     *
+     * @param agentsText 当前完整 `AGENTS.md` 文本，可使用 LF 或 CRLF，文件末尾可没有换行。
+     * @param desired 当前订阅 Revision 生成的标准入口，概要必须非空才具备足够的定位证据。
+     * @return 所有满足边界约束的候选；调用方只在唯一命中时执行修复。
+     */
+    private fun incompleteManagedCoreMatches(
+        agentsText: String,
+        desired: EncodedRuleAgentsEntry,
+    ): List<IncompleteManagedCoreMatch> {
+        if (desired.summary.isEmpty()) return emptyList()
+        val desiredCore = "${desired.headingLevel.markdownPrefix} ${desired.title}\n\n${desired.summary}"
+        check(desired.markdown.startsWith(desiredCore)) { "AGENTS 标准入口结构与标题概要定位协议不一致" }
+        val suffix = desired.markdown.removePrefix(desiredCore)
+
+        return RuleRoutingHeadingLevel.entries.flatMap { headingLevel ->
+            val lfCore = "${headingLevel.markdownPrefix} ${desired.title}\n\n${desired.summary}"
+            listOf(lfCore to suffix, lfCore.replace("\n", "\r\n") to suffix.replace("\n", "\r\n"))
+                .distinctBy { it.first }
+                .flatMap { (candidate, candidateSuffix) ->
+                    exactOffsets(agentsText, candidate)
+                        .filter { offset -> isCompleteLineRange(agentsText, offset, candidate.length) }
+                        .map { offset -> IncompleteManagedCoreMatch(offset, candidate, candidateSuffix) }
+                }
+        }
+    }
+
+    /** 标题必须从新行开始，概要必须在行尾或文件尾结束，防止匹配更长的人工段落。 */
+    private fun isCompleteLineRange(text: String, offset: Int, length: Int): Boolean {
+        val startsAtLineBoundary = offset == 0 || text[offset - 1] == '\n'
+        val end = offset + length
+        val endsAtLineBoundary = end == text.length || text[end] == '\r' || text[end] == '\n'
+        return startsAtLineBoundary && endsAtLineBoundary
     }
 
     /** 返回所有非重叠精确命中位置；空目标由编码器前置约束保证不会出现。 */
@@ -250,6 +358,13 @@ class RuleAgentsEntryCodec(
         const val SCHEMA_VERSION: Int = 3
     }
 }
+
+/** 只剩标题与概要的受管入口候选，以及按现场换行风格生成的缺失后缀。 */
+private data class IncompleteManagedCoreMatch(
+    val offset: Int,
+    val matchedCore: String,
+    val missingSuffix: String,
+)
 
 /** 一条确定性的 AGENTS Rule 辅助入口；[contentHash] 不代表 AGENTS 现场文件 Hash。 */
 data class EncodedRuleAgentsEntry(
@@ -286,11 +401,15 @@ enum class RuleAgentsEntryDiscovery {
         }
 }
 
-/** AGENTS 辅助入口的保守变化类型；只有 APPEND/REPLACE 会产生新文件字节。 */
+/** AGENTS 辅助入口的保守变化类型；追加、替换和删除类型会产生新文件字节。 */
 enum class RuleAgentsMutationType {
     NO_CHANGE,
     APPEND,
+    /** 无法安全定位人工片段时保留全部现场，并在用户逐卡授权后于文件末尾追加标准入口。 */
+    APPEND_AFTER_MANUAL,
     REPLACE,
+    /** 删除 manifest 能够精确证明的唯一历史入口。 */
+    REMOVE,
     DISCOVERED,
     PRESERVE_MANUAL,
 }

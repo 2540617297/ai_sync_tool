@@ -15,6 +15,27 @@ import kotlin.test.assertTrue
 /** 验证 Rule 详情“项目”页签的中央关联和风险 Tips 判定，不启动 Compose 窗口或读取文件。 */
 class ManagedRuleLibraryContentTest {
     /**
+     * 场景：中央 Rule 主表需要像 MCP 一样直接展示三端用户级同步状态。
+     * 预期：三个 Global 列位于中央身份列之后，项目与中央生效状态仍保留且不会被混用。
+     */
+    @Test
+    fun `rule table exposes per tool user sync columns`() {
+        assertEquals(
+            listOf(
+                "Rule 名称",
+                "类型",
+                "SHA-256",
+                "Codex Global",
+                "Cursor Global",
+                "Claude Global",
+                "项目",
+                "状态",
+            ),
+            RuleLibraryTableHeaders,
+        )
+    }
+
+    /**
      * 场景：Rule 项目发现采用与 MCP 一致的逻辑分组层级，并允许从详情导航预填查询。
      * 预期：名称、工具、项目和物理路径均能命中对应分组；空白查询保持服务层原始顺序。
      */

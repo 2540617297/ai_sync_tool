@@ -3,6 +3,7 @@ package com.ttxp.aisync.infrastructure
 import com.ttxp.aisync.domain.AppColorPreset
 import com.ttxp.aisync.domain.AppPage
 import com.ttxp.aisync.domain.ApplicationSettings
+import com.ttxp.aisync.domain.ApplicationVersion
 import com.ttxp.aisync.domain.ArtifactType
 import com.ttxp.aisync.domain.CodexSkillDirectory
 import com.ttxp.aisync.domain.CursorSkillDirectory
@@ -47,9 +48,11 @@ class ApplicationSettingsStoreTest {
             codexSkillDirectory = CodexSkillDirectory.DOT_AGENTS,
             cursorSkillDirectory = CursorSkillDirectory.DOT_AGENTS,
             codexRuleDirectory = ".team/codex-guidance",
+            cursorUserRulePluginName = "my-company-user-rules",
             proxyUrl = "http://127.0.0.1:7890",
             textScalePercent = 117,
             colorPreset = AppColorPreset.BLUE,
+            ignoredApplicationUpdateVersion = ApplicationVersion.parse("1.0.3"),
             lastOpenedPage = AppPage.SYNC,
             lastOpenedArtifactType = ArtifactType.RULE,
             lastOpenedSyncCenterTab = SyncCenterTab.DEPLOYMENT_STATUS,
@@ -63,12 +66,24 @@ class ApplicationSettingsStoreTest {
         assertEquals(CodexSkillDirectory.DOT_AGENTS, actual.codexSkillDirectory)
         assertEquals(CursorSkillDirectory.DOT_AGENTS, actual.cursorSkillDirectory)
         assertEquals(".team/codex-guidance", actual.codexRuleDirectory)
+        assertEquals("my-company-user-rules", actual.cursorUserRulePluginName)
         assertEquals("http://127.0.0.1:7890", actual.proxyUrl)
         assertEquals(117, actual.textScalePercent)
         assertEquals(AppColorPreset.BLUE, actual.colorPreset)
+        assertEquals(ApplicationVersion.parse("1.0.3"), actual.ignoredApplicationUpdateVersion)
         assertEquals(AppPage.SYNC, actual.lastOpenedPage)
         assertEquals(ArtifactType.RULE, actual.lastOpenedArtifactType)
         assertEquals(SyncCenterTab.DEPLOYMENT_STATUS, actual.lastOpenedSyncCenterTab)
+    }
+
+    /** 损坏的忽略版本不能永久压制新版提示，应按未忽略状态安全恢复。 */
+    @Test
+    fun `malformed ignored update version falls back to null`() {
+        val temp = createTempDirectory("ai-sync-settings-invalid-ignored-update")
+        val settingsFile = temp.resolve("bootstrap.properties")
+        Files.writeString(settingsFile, "ignoredApplicationUpdateVersion=not-a-version\n")
+
+        assertNull(ApplicationSettingsStore(settingsFile).load().ignoredApplicationUpdateVersion)
     }
 
     /**
@@ -204,6 +219,23 @@ class ApplicationSettingsStoreTest {
             true,
             Files.readAllLines(settingsFile).any { line -> line == "codexRuleDirectory=.codex/guidance" },
         )
+    }
+
+    /**
+     * 场景：用户自定义安全的 Cursor 插件名，随后手工把 Properties 改成路径穿越文本。
+     * 预期：合法名称可往返；损坏值读取时回退默认插件名，不能把扫描或同步根带出固定父目录。
+     */
+    @Test
+    fun `cursor user rule plugin name round trips and unsafe value falls back`() {
+        val temp = createTempDirectory("ai-sync-settings-cursor-rule-plugin")
+        val settingsFile = temp.resolve("bootstrap.properties")
+        val store = ApplicationSettingsStore(settingsFile)
+
+        store.save(ApplicationSettings(cursorUserRulePluginName = "team-cursor-rules"))
+        assertEquals("team-cursor-rules", store.load().cursorUserRulePluginName)
+
+        Files.writeString(settingsFile, "cursorUserRulePluginName=../outside\n")
+        assertEquals("ai-sync-tool-user-rules", store.load().cursorUserRulePluginName)
     }
 
     /**

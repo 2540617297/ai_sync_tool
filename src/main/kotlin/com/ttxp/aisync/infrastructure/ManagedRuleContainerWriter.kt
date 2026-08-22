@@ -41,10 +41,12 @@ class ManagedRuleContainerWriter(
         observer: ManagedRuleContainerStageObserver = ManagedRuleContainerStageObserver.NONE,
     ): ManagedRuleContainerWriteResult {
         val root = request.projectRoot.toAbsolutePath().normalize()
+        val manifestRoot = request.manifestRoot.toAbsolutePath().normalize()
         val target = request.targetPath.toAbsolutePath().normalize()
         val manifest = request.manifestPath.toAbsolutePath().normalize()
         safeFiles.validateTarget(root, target)
-        safeFiles.validateTarget(root, manifest)
+        // 项目入口和应用状态清单属于两个受控根；分别校验，禁止用共同父目录扩大写入边界。
+        safeFiles.validateTarget(manifestRoot, manifest)
         require(target != manifest) { "Rule 入口文件与 manifest 不能是同一个文件" }
         require(hash(request.targetContent) == request.expectedInstalledContainerHash) { "Rule 容器字节与计划 Hash 不一致" }
         require(hash(request.manifestContent) == request.expectedInstalledManifestHash) { "Rule manifest 字节与计划 Hash 不一致" }
@@ -135,13 +137,15 @@ class ManagedRuleContainerWriter(
                 installedContainerHash = request.expectedInstalledContainerHash,
                 previousManifestHash = manifestOldHash,
                 installedManifestHash = request.expectedInstalledManifestHash,
+                manifestRoot = manifestRoot,
             )
             observer.verified(result)
             listOfNotNull(targetRollback, manifestRollback).forEach { rollback ->
                 // 两个正式文件已经完成解析与 Hash 校验；临时旧版本清理失败不能反向触发半套补偿。
                 // 持久化 backup 仍是恢复依据，遗留的隐藏 rollback 可由启动恢复路径安全清理。
                 if (Files.exists(rollback, LinkOption.NOFOLLOW_LINKS)) {
-                    runCatching { safeFiles.deleteCreatedPath(rollback, root) }
+                    val boundaryRoot = if (rollback == manifestRollback) manifestRoot else root
+                    runCatching { safeFiles.deleteCreatedPath(rollback, boundaryRoot) }
                 }
             }
             return result
@@ -149,6 +153,7 @@ class ManagedRuleContainerWriter(
             val rollbackError = runCatching {
                 rollbackFailedInstall(
                     root,
+                    manifestRoot,
                     target,
                     manifest,
                     targetStaging,
@@ -173,7 +178,7 @@ class ManagedRuleContainerWriter(
             listOf(targetStaging, manifestStaging).forEach { staging ->
                 if (Files.exists(staging, LinkOption.NOFOLLOW_LINKS)) Files.delete(staging)
             }
-            safeFiles.deleteEmptyParents(manifest.parent, root)
+            safeFiles.deleteEmptyParents(manifest.parent, manifestRoot)
             safeFiles.deleteEmptyParents(target.parent, root)
         }
     }
@@ -186,8 +191,9 @@ class ManagedRuleContainerWriter(
      */
     fun restore(projectRoot: Path, result: ManagedRuleContainerWriteResult) {
         val root = projectRoot.toAbsolutePath().normalize()
+        val manifestRoot = result.manifestRoot.toAbsolutePath().normalize()
         safeFiles.validateTarget(root, result.targetPath)
-        safeFiles.validateTarget(root, result.manifestPath)
+        safeFiles.validateTarget(manifestRoot, result.manifestPath)
         require(currentHash(result.targetPath) == result.installedContainerHash) {
             "Rule 入口文件在安装后被修改，拒绝自动恢复。"
         }
@@ -225,7 +231,7 @@ class ManagedRuleContainerWriter(
                 runCatching { safeFiles.deleteCreatedPath(result.targetPath, root) }.onFailure(error::addSuppressed)
             }
             if (manifestOldInstalled && Files.exists(result.manifestPath, LinkOption.NOFOLLOW_LINKS)) {
-                runCatching { safeFiles.deleteCreatedPath(result.manifestPath, root) }.onFailure(error::addSuppressed)
+                runCatching { safeFiles.deleteCreatedPath(result.manifestPath, manifestRoot) }.onFailure(error::addSuppressed)
             }
             if (!Files.exists(result.targetPath, LinkOption.NOFOLLOW_LINKS) && Files.exists(targetFailed, LinkOption.NOFOLLOW_LINKS)) {
                 runCatching { mover.move(targetFailed, result.targetPath) }.onFailure(error::addSuppressed)
@@ -241,8 +247,8 @@ class ManagedRuleContainerWriter(
         }
         // 到这里两个旧版本已经验证完成；清理失败只会留下已知新版本的临时副本，不能再触发反向切换。
         safeFiles.deleteCreatedPath(targetFailed, root)
-        safeFiles.deleteCreatedPath(manifestFailed, root)
-        safeFiles.deleteEmptyParents(result.manifestPath.parent, root)
+        safeFiles.deleteCreatedPath(manifestFailed, manifestRoot)
+        safeFiles.deleteEmptyParents(result.manifestPath.parent, manifestRoot)
         safeFiles.deleteEmptyParents(result.targetPath.parent, root)
     }
 
@@ -260,6 +266,7 @@ class ManagedRuleContainerWriter(
     /** 安装途中失败时按 manifest、入口文件的逆序恢复，且复核两个旧 Hash。 */
     private fun rollbackFailedInstall(
         root: Path,
+        manifestRoot: Path,
         target: Path,
         manifest: Path,
         targetStaging: Path,
@@ -273,7 +280,9 @@ class ManagedRuleContainerWriter(
         manifestMoved: Boolean,
         manifestInstalled: Boolean,
     ) {
-        if (manifestInstalled && Files.exists(manifest, LinkOption.NOFOLLOW_LINKS)) safeFiles.deleteCreatedPath(manifest, root)
+        if (manifestInstalled && Files.exists(manifest, LinkOption.NOFOLLOW_LINKS)) {
+            safeFiles.deleteCreatedPath(manifest, manifestRoot)
+        }
         if (manifestMoved) mover.move(requireNotNull(manifestRollback), manifest)
         if (targetInstalled && Files.exists(target, LinkOption.NOFOLLOW_LINKS)) safeFiles.deleteCreatedPath(target, root)
         if (targetMoved) mover.move(requireNotNull(targetRollback), target)
@@ -345,6 +354,8 @@ data class ManagedRuleContainerWriteRequest(
     val backupOperationId: String? = null,
     /** 操作日志中的项目显示名，仅用于人类可读目录；为空时回退项目根目录名。 */
     val backupProjectName: String? = null,
+    /** manifest 所属受控根；生产为应用数据目录，测试可回退项目根。 */
+    val manifestRoot: Path = projectRoot,
 )
 
 /** 成功安装后的双文件身份；[backupDirectory] 内按固定文件名保存存在过的旧版本。 */
@@ -356,6 +367,8 @@ data class ManagedRuleContainerWriteResult(
     val installedContainerHash: String,
     val previousManifestHash: String?,
     val installedManifestHash: String,
+    /** manifest 的独立安全边界，用于补偿和临时文件清理。 */
+    val manifestRoot: Path,
 ) {
     /** 兼容现有执行结果列表，只暴露共享入口文件的一次物理写入。 */
     fun targetResult(): RuleFileWriteResult = RuleFileWriteResult(

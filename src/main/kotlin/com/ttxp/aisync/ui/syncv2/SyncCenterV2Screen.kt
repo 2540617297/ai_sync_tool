@@ -162,7 +162,25 @@ private fun inspectNavigationUserTargets(
             },
         )
 
-    ArtifactType.RULE -> UserTargetNavigationInspection(emptySet())
+    ArtifactType.RULE -> {
+        val existingTools = linkedSetOf<ToolType>()
+        var failedToolCount = 0
+        ToolType.entries.forEach { tool ->
+            runCatching { service.plan(request.artifactId, ArtifactType.RULE, tool) }
+                .onSuccess { plan ->
+                    if (plan.state != SyncState.MISSING && plan.executionSupported) existingTools += tool
+                }
+                .onFailure { failedToolCount += 1 }
+        }
+        UserTargetNavigationInspection(
+            existingTools = existingTools,
+            warning = if (failedToolCount > 0) {
+                "有 $failedToolCount 个用户级 Rule 目标无法安全检查，请手动复核同步目标。"
+            } else {
+                null
+            },
+        )
+    }
 }
 
 /**
@@ -197,6 +215,45 @@ internal fun mixedExecutionFailureMessage(failures: List<MixedExecutionFailure>)
         separator = "\n",
         prefix = "以下 ${failures.size} 项同步失败，其它已成功项不会回滚：\n",
     ) { failure -> "• ${failure.displayMessage()}" }
+
+/**
+ * 生成一次混合计划执行后的真实结果摘要。
+ *
+ * 计划展示数与实际执行数必须分开：未授权高风险操作、不可执行、无需执行和未选择项从未进入执行器，不能
+ * 被“成功”数量吸收。成功执行但没有净写入也单独说明，避免用户把校验成功误认为文件已经更新。
+ *
+ * @param prepared 用户最终确认的安全计划以及确认时冻结的未执行分类统计。
+ * @param successfulItemCount 实际进入执行器且成功完成的项目数量，可包含没有净写入的安全校验。
+ * @param failureCount 实际进入执行器但失败的项目数量。
+ * @param writtenItemCount 实际产生净文件或配置写入的项目数量。
+ * @param scanSummary 成功写入后的项目扫描缓存刷新摘要。
+ * @param modifiedUserTargetCount 发生净写入的用户级目标数量。
+ * @return 可直接展示给用户的单段中文摘要，不包含配置正文或敏感值。
+ */
+internal fun mixedExecutionCompletionMessage(
+    prepared: PreparedMixedExecution,
+    successfulItemCount: Int,
+    failureCount: Int,
+    writtenItemCount: Int,
+    scanSummary: String,
+    modifiedUserTargetCount: Int,
+): String = buildString {
+    val executedItemCount = successfulItemCount + failureCount
+    append("逐项同步完成：计划显示 ${prepared.displayedItemCount} 项，实际执行 $executedItemCount 项，")
+    append("成功 $successfulItemCount 项，失败 $failureCount 项。")
+    if (writtenItemCount == 0) {
+        append(" 本次没有同步项产生文件写入。")
+    } else {
+        append(" 成功写入 $writtenItemCount 项。")
+    }
+    append(
+        " 未执行：未授权高风险操作 ${prepared.unapprovedOverwriteCount} 项、不可执行 ${prepared.blockedItemCount} 项、" +
+            "无需执行 ${prepared.noActionItemCount} 项、未选择 ${prepared.unselectedDirectItemCount} 项。",
+    )
+    append(" $scanSummary")
+    if (prepared.userPlans.isNotEmpty()) append(" 用户级成功写入 $modifiedUserTargetCount 项。")
+    append(" 执行日志与相关备份已保留。")
+}
 
 /**
  * 在前序 MCP 单元可能更新共享配置文件后，为下一 Server 刷新容器 Hash。
@@ -264,7 +321,8 @@ internal fun refreshIsolatedRulePlan(
             fresh.desiredTargetHash == approved.desiredTargetHash &&
             fresh.targetHash == approved.targetHash &&
             fresh.operationType == approved.operationType &&
-            fresh.state == approved.state,
+            fresh.state == approved.state &&
+            fresh.auxiliaryAppendApprovalRequired == approved.auxiliaryAppendApprovalRequired,
     ) {
         "Rule 在确认后发生业务变化，请重新生成计划：${approved.artifactName}"
     }
@@ -858,6 +916,7 @@ internal fun SyncCenterV2Screen(
             val failedProjectSubscriptionIds = linkedSetOf<String>()
             val failedUserTargets = linkedSetOf<Pair<String, ToolType>>()
             var successfulItemCount = 0
+            var successfulWriteItemCount = 0
             var draftCleanupWarning: String? = null
             withContext(Dispatchers.IO) {
                 // 一次确认只生成一个展示批次 ID；每条操作仍建立独立 job、备份和补偿事务。
@@ -885,6 +944,7 @@ internal fun SyncCenterV2Screen(
                         // SUCCEEDED 表示发生净写入；NO_CHANGE 只产生 SKIPPED，不需要刷新项目扫描缓存。
                         if (result.records.any { record -> record.stage == SyncExecutionStage.SUCCEEDED }) {
                             successfulModifiedProjectIds += result.job.projectId
+                            successfulWriteItemCount += 1
                         }
                     }.onSuccess {
                         successfulItemCount += 1
@@ -917,7 +977,10 @@ internal fun SyncCenterV2Screen(
                             ),
                             batchId = operationBatchId,
                         )
-                        if (result.writes.isNotEmpty()) successfulModifiedProjectIds += result.projectId
+                        if (result.writes.isNotEmpty()) {
+                            successfulModifiedProjectIds += result.projectId
+                            successfulWriteItemCount += 1
+                        }
                     }.onSuccess {
                         successfulItemCount += 1
                     }.onFailure { error ->
@@ -942,10 +1005,15 @@ internal fun SyncCenterV2Screen(
                             approval = RuleSyncExecutionApproval(
                                 unmanagedOverwriteSubscriptionIds =
                                     prepared.unmanagedRuleSubscriptionIds.intersect(setOf(operation.subscriptionId)),
+                                agentsAppendSubscriptionIds =
+                                    prepared.agentsAppendRuleSubscriptionIds.intersect(setOf(operation.subscriptionId)),
                             ),
                             batchId = operationBatchId,
                         )
-                        if (result.writes.isNotEmpty()) successfulModifiedProjectIds += result.projectId
+                        if (result.writes.isNotEmpty()) {
+                            successfulModifiedProjectIds += result.projectId
+                            successfulWriteItemCount += 1
+                        }
                     }.onSuccess {
                         successfulItemCount += 1
                     }.onFailure { error ->
@@ -973,7 +1041,10 @@ internal fun SyncCenterV2Screen(
                         )
                     }.onSuccess { result ->
                         successfulItemCount += 1
-                        if (result.changed) modifiedUserTargetCount += 1
+                        if (result.changed) {
+                            modifiedUserTargetCount += 1
+                            successfulWriteItemCount += 1
+                        }
                     }.onFailure { error ->
                         failedUserTargets += plan.artifactId to plan.targetTool
                         failures += MixedExecutionFailure(
@@ -1035,7 +1106,6 @@ internal fun SyncCenterV2Screen(
                 else ->
                     "已重新扫描 ${scanRefresh.refreshedProjectIds.size} 个成功修改的项目并更新 SQLite 缓存。"
             }
-            val totalItemCount = successfulItemCount + failures.size
             if (draftCleanupWarning == null) {
                 /*
                  * 只保留失败项供用户重试。成功项已经写入基线，未勾选项已撤销临时订阅；继续保留
@@ -1077,14 +1147,14 @@ internal fun SyncCenterV2Screen(
                 planExecutionError = combinedWarning
             }
             reloadSnapshot(
-                successMessage = buildString {
-                    append("逐项同步完成：共 $totalItemCount 项，成功 $successfulItemCount 项，失败 ${failures.size} 项。")
-                    append(" $scanSummary")
-                    if (prepared.userPlans.isNotEmpty()) {
-                        append(" 用户级成功写入 $modifiedUserTargetCount 项。")
-                    }
-                    append(" 执行日志与相关备份已保留。")
-                },
+                successMessage = mixedExecutionCompletionMessage(
+                    prepared = prepared,
+                    successfulItemCount = successfulItemCount,
+                    failureCount = failures.size,
+                    writtenItemCount = successfulWriteItemCount,
+                    scanSummary = scanSummary,
+                    modifiedUserTargetCount = modifiedUserTargetCount,
+                ),
                 warningMessage = combinedWarning,
                 inspectLiveState = true,
             )
@@ -1367,6 +1437,11 @@ internal fun SyncCenterV2Screen(
             loadUserMcpDiffPreview = { plan ->
                 withContext(Dispatchers.IO) {
                     centralUserSyncService.buildMcpDiffPreview(plan)
+                }
+            },
+            loadUserRuleDiffPreview = { plan ->
+                withContext(Dispatchers.IO) {
+                    centralUserSyncService.buildRuleDiffPreview(plan)
                 }
             },
             onConfirm = ::executePreparedPlans,

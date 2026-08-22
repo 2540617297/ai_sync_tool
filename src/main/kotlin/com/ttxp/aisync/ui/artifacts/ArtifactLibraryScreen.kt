@@ -80,6 +80,7 @@ import androidx.compose.ui.window.rememberDialogState
 import com.ttxp.aisync.application.CentralArtifactService
 import com.ttxp.aisync.application.CentralUserConfigurationSyncService
 import com.ttxp.aisync.application.CentralUserMcpSyncState
+import com.ttxp.aisync.application.CentralUserRuleSyncTarget
 import com.ttxp.aisync.application.McpScopedRemovalService
 import com.ttxp.aisync.application.McpSyncPlanningService
 import com.ttxp.aisync.application.ProjectWorkspaceService
@@ -579,10 +580,10 @@ internal fun mcpDiscoveryQueryForNavigation(request: ArtifactLibraryNavigationRe
  *
  * @param service 中央制品应用服务，负责只读查询、导入和经确认的管理动作。
  * @param skillScopedRemovalService 项目级/用户级 Skill 物理副本移除服务；负责来源复核、安全写盘与审计。
- * @param centralUserSyncService 用户级同步规划服务；本页面只使用其批量 MCP 内容检查，不在制品库
- * 页面直接写 Codex、Cursor 或 Claude 用户配置。
+ * @param centralUserSyncService 用户级同步规划服务；本页面只使用其批量 MCP/Rule 内容检查，不在
+ * 制品库页面直接写 Codex、Cursor 或 Claude 用户配置。
  * @param userEnvironmentService 用户级配置只读发现服务。扫描结果只保留在当前应用运行期，不进入
- * 项目扫描缓存或订阅；只有用户明确点击导入的 Skill/MCP 来源才由中央服务创建 Revision。
+ * 项目扫描缓存或订阅；只有用户明确点击导入的 Skill/MCP/Rule 来源才由中央服务创建 Revision。
  * @param isActive 当前是否为侧栏正在展示的页面。重新激活时必须重读数据库缓存，因为保留宿主
  * 不会销毁并重建本页面，不能把上次进入时的内存快照当作当前项目现场。
  * @param projectScanCacheRevision 项目扫描缓存的应用内失效版本；每次变化都重新查询项目 Skill、
@@ -716,6 +717,10 @@ fun ArtifactLibraryScreen(
     var mcpUserSyncStatesByNormalizedName by remember {
         mutableStateOf<Map<String, Map<ToolType, CentralUserMcpSyncState>>>(emptyMap())
     }
+    // Rule 使用目标渲染后的正文与协议辅助文件状态，不能用用户物理文件 Hash 对比中央 canonical Hash。
+    var ruleUserSyncTargetsByNormalizedName by remember {
+        mutableStateOf<Map<String, Map<ToolType, CentralUserRuleSyncTarget>>>(emptyMap())
+    }
     // 用户级来源正文只在显式查看窗口存活；关闭窗口后释放，不进入扫描快照或普通页面消息。
     var userMcpSourcePreview by remember { mutableStateOf<McpSourceFilePreview?>(null) }
     // 用户级中央对比仅保存应用服务生成的脱敏字段摘要；关闭窗口后立即释放。
@@ -776,6 +781,27 @@ fun ArtifactLibraryScreen(
     }
 
     /**
+     * 重新计算用户级 Rule 与中央 ACTIVE 的名称级协议状态映射。
+     *
+     * 状态来自生产 Rule 规划器的目标渲染结果，Codex Guidance/AGENTS、Cursor 插件和 Claude 文件均
+     * 按各自协议比较；Compose 只保存枚举结论，不把正文或 Hash 带入页面状态。
+     */
+    suspend fun reloadRuleUserSyncStates() {
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                val inspected = centralUserSyncService.inspectRuleUserSyncStates()
+                val normalizedNamesById = service.listLocalArtifacts()
+                    .filter { artifact -> artifact.type == ArtifactType.RULE }
+                    .associate { artifact -> artifact.id to artifact.normalizedName }
+                inspected.targetsByArtifact.mapNotNull { (artifactId, targets) ->
+                    normalizedNamesById[artifactId]?.let { normalizedName -> normalizedName to targets }
+                }.toMap()
+            }
+        }
+        loaded.onSuccess { targets -> ruleUserSyncTargetsByNormalizedName = targets }
+    }
+
+    /**
      * 重新扫描用户级标准位置并更新三个制品页签共用的逻辑分组。
      *
      * 扫描服务只读当前用户目录；MCP 仅返回 Server 级安全摘要，不能在这里计算整文件 Hash。失败时
@@ -786,6 +812,7 @@ fun ArtifactLibraryScreen(
         userEnvironmentSnapshot = snapshot
         userConfigurationGroups = UserConfigurationGroupingService.group(snapshot.artifacts)
         reloadMcpUserSyncStates()
+        reloadRuleUserSyncStates()
     }
 
     /**
@@ -1157,6 +1184,44 @@ fun ArtifactLibraryScreen(
             runCatching { withContext(Dispatchers.IO) { service.compareUserRuleWithCentral(source, userHome) } }
                 .onSuccess { comparison -> userRuleCentralComparison = comparison }
                 .onFailure { error -> userMcpSourceErrorMessage = error.message ?: "对比用户级 Rule 与中央制品库失败。" }
+            isBusy = false
+        }
+    }
+
+    /**
+     * 从用户级发现二级框导入一个明确的 Rule 文件。
+     *
+     * UI 只传递当前扫描快照中的来源引用；应用服务会重新扫描标准用户位置、复核实时指纹并按来源
+     * 工具解析，成功后只刷新中央 Rule 与当前二级框消息，不修改原用户文件或创建项目关系。
+     */
+    fun importUserRule(source: UserConfigurationArtifact) {
+        val userHome = userEnvironmentSnapshot?.userHome
+        if (userHome == null) {
+            userMcpSourceErrorMessage = "用户环境快照尚未加载，请先重新扫描。"
+            return
+        }
+        coroutineScope.launch {
+            isBusy = true
+            userMcpSourceActionMessage = null
+            userMcpSourceErrorMessage = null
+            runCatching { withContext(Dispatchers.IO) { service.importUserRule(source, userHome) } }
+                .onSuccess { result ->
+                    reload(result.artifact.id)
+                    reloadRuleUserSyncStates()
+                    val message = when (result.change) {
+                        ArtifactImportChange.CREATED_REVISION ->
+                            "${result.artifact.name} 已从用户级 Rule 导入为 r${result.revision.catalogRevision} 并激活。"
+                        ArtifactImportChange.REACTIVATED_REVISION ->
+                            "已从用户级 Rule 重新激活 ${result.artifact.name} 的 r${result.revision.catalogRevision}。"
+                        ArtifactImportChange.NO_CHANGE ->
+                            "${result.artifact.name} 与中央生效 Rule Revision 一致，无需新增版本。"
+                    }
+                    statusMessage = message
+                    userMcpSourceActionMessage = message
+                }
+                .onFailure { error ->
+                    userMcpSourceErrorMessage = error.message ?: "导入用户级 Rule 失败。"
+                }
             isBusy = false
         }
     }
@@ -1720,6 +1785,7 @@ fun ArtifactLibraryScreen(
                     // Skill 后仍然存在，同时尚未访问 Rule 时不会提前读取中央库。
                     ManagedRuleLibraryContent(
                         service = service,
+                        centralUserSyncService = centralUserSyncService,
                         syncPlanningService = ruleSyncPlanningService,
                         syncExecutionService = ruleSyncExecutionService,
                         projectWorkspaceService = projectWorkspaceService,
@@ -2179,8 +2245,10 @@ fun ArtifactLibraryScreen(
             sourceErrorMessage = userMcpSourceErrorMessage,
             pendingMcpEnvFilePlan = pendingUserMcpEnvImport?.plan,
             mcpUserSyncStatesByNormalizedName = mcpUserSyncStatesByNormalizedName,
+            ruleUserSyncTargetsByNormalizedName = ruleUserSyncTargetsByNormalizedName,
             onRefresh = ::refreshUserEnvironment,
             onImportMcp = if (type == ArtifactType.MCP) ::importUserMcp else null,
+            onImportRule = if (type == ArtifactType.RULE) ::importUserRule else null,
             onOpenSourceFolder = when (type) {
                 ArtifactType.MCP -> ::openUserMcpSourceFolder
                 ArtifactType.RULE -> ::openUserRuleSourceFolder

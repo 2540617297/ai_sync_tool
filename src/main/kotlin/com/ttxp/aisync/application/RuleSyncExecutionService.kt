@@ -34,6 +34,7 @@ import com.ttxp.aisync.infrastructure.ReferencedRuleBundleWriter
 import com.ttxp.aisync.infrastructure.RuleAgentsEntryCodec
 import com.ttxp.aisync.infrastructure.RuleCanonicalCodec
 import com.ttxp.aisync.infrastructure.RuleFileWriteRequest
+import com.ttxp.aisync.infrastructure.RuleFileRemovalRequest
 import com.ttxp.aisync.infrastructure.RuleFileWriteResult
 import com.ttxp.aisync.infrastructure.RuleSafeFileWriter
 import com.ttxp.aisync.infrastructure.RuleTargetFormatRenderer
@@ -41,6 +42,7 @@ import com.ttxp.aisync.infrastructure.RuleManifestContainer
 import com.ttxp.aisync.infrastructure.RuleManifestEntry
 import com.ttxp.aisync.infrastructure.RuleProjectManifest
 import com.ttxp.aisync.infrastructure.RuleProjectManifestCodec
+import com.ttxp.aisync.infrastructure.UnsupportedRuleManifestVersionException
 import com.ttxp.aisync.infrastructure.RuleWriteRecoveryPaths
 import com.ttxp.aisync.infrastructure.RuleWriteStageObserver
 import com.ttxp.aisync.infrastructure.SafeDirectoryOperations
@@ -83,12 +85,16 @@ class RuleSyncExecutionService(
     private val referencedWriter: ReferencedRuleBundleWriter = ReferencedRuleBundleWriter(),
     private val managedSnapshotCodec: ManagedRuleSnapshotCodec = ManagedRuleSnapshotCodec(),
     private val executionFaultInjector: RuleSyncExecutionFaultInjector = RuleSyncExecutionFaultInjector.NONE,
+    /** 项目 Rule manifest 的独立安全边界；生产值为应用数据目录。 */
+    applicationDataRoot: Path = AppPaths.dataDirectory(),
 ) {
+    private val normalizedApplicationDataRoot: Path = applicationDataRoot.toAbsolutePath().normalize()
+
     /**
      * 执行单项目 Rule 计划。
      *
      * @param plan 用户刚预览的计划；调用开始后仍会重新生成，不是永久授权凭证。
-     * @param approval 只允许精确授权当前计划的 UNMANAGED 目标接管；其它冲突始终阻断。
+     * @param approval 只允许精确授权当前计划的 UNMANAGED 目标接管或 AGENTS 文件尾追加；其它冲突始终阻断。
      * @param batchId 上层一次确认操作的稳定批次 ID；null 表示独立执行并以新作业 ID 建立批次。
      * @return 本次实际写入结果和一次性提交的基线；NO_CHANGE 不产生写入结果。
      * @throws IllegalArgumentException 空计划、重复目标、非法授权或硬冲突时抛出。
@@ -227,29 +233,42 @@ class RuleSyncExecutionService(
     }
 
     /**
-     * 执行一条用户二次确认的受管 Rule 删除计划。
+     * 执行一条用户二次确认的项目级 Rule 删除计划。
      *
-     * 删除只修改目标入口文件中的指定区块和项目 manifest；中央制品、区块外正文及其它 Rule 不变。
-     * 双文件安装验证完成后，才按稳定订阅 ID 删除订阅和级联基线。数据库删除失败会恢复双文件；若
-     * 订阅已经删除但最终审计异常，则保留新文件并让启动恢复补齐成功，避免恢复出“文件存在但无订阅”
-     * 的旧部署。
+     * Cursor/Claude 删除独立文件；Codex 在同一 Bundle 补偿事务中删除 Guidance、精确清理 AGENTS
+     * 引用并更新 manifest；历史受管区块仍沿用原双文件协议。所有模式都在项目文件终态验证完成后才
+     * 删除稳定订阅 ID 和级联基线。数据库提交失败会恢复项目文件，订阅已删除后的审计异常则交给启动
+     * 恢复补齐成功，避免形成“文件已恢复但订阅不存在”的反向不一致。
      *
      * @param plan [RuleSyncPlanningService.buildRemovalPlan] 刚生成的单条 DELETE 计划。
-     * @return 被移除的订阅 ID 和共享入口文件物理写入结果。
+     * @param approval 可选的 `AGENTS.md` 内存草稿授权；仅 Codex 引用模式接受，并随执行前重规划复核。
+     * @return 被移除的订阅 ID 和目标文件删除摘要；`installedHash` 为空表示目标终态不存在。
      */
-    fun executeRemoval(plan: RuleSyncPlan): RuleDeploymentRemovalResult {
+    fun executeRemoval(
+        plan: RuleSyncPlan,
+        approval: RuleDeploymentRemovalApproval = RuleDeploymentRemovalApproval(),
+    ): RuleDeploymentRemovalResult {
         require(plan.operations.size == 1) { "Rule 删除计划必须且只能包含一条操作" }
         val operation = plan.operations.single()
         require(operation.operationType == SyncOperationType.DELETE) { "Rule 删除执行器只接受 DELETE 计划" }
-        require(operation.managementMode == RuleTargetManagementMode.MANAGED_BLOCK && operation.executionSupported) {
-            "当前 Rule 删除计划不具备受管区块安全执行条件"
+        require(operation.executionSupported) {
+            "当前 Rule 删除计划不具备安全执行条件"
+        }
+        require(approval.agentsDraft == null || operation.managementMode == RuleTargetManagementMode.REFERENCED_GUIDANCE) {
+            "只有 Codex Guidance 删除允许携带 AGENTS.md 草稿"
         }
         val job = executionRepository.createRuleJob(plan)
         val record = executionRepository.loadJob(job.id).second.single()
-        var installed: ManagedRuleContainerWriteResult? = null
+        var writeResult: RuleFileWriteResult? = null
+        var restoreInstalledFiles: (() -> Unit)? = null
         var subscriptionRemoved = false
         try {
-            val fresh = planningService.buildRemovalPlan(plan.projectId, operation.artifactId, operation.targetTool)
+            val fresh = planningService.buildRemovalPlan(
+                plan.projectId,
+                operation.artifactId,
+                operation.targetTool,
+                approval.agentsDraft,
+            )
             val freshOperation = fresh.operations.single()
             if (!operation.sameSafetySnapshot(freshOperation)) {
                 throw StaleSyncPlanException("Rule 删除计划已过期，请重新预览：${operation.artifactName}")
@@ -260,37 +279,94 @@ class RuleSyncExecutionService(
             require(managedSnapshotCodec.calculateContentHash(context.centralStoragePath) == operation.centralHash) {
                 "中央 Rule 快照在删除执行前已变化：${operation.artifactName}"
             }
-            val payload = buildManagedRemovalPayload(operation, context)
-            require(payload.containerHash == operation.desiredContainerHash) { "Rule 删除后的入口文件 Hash 已变化" }
-            require(payload.manifestHash == operation.desiredManifestHash) { "Rule 删除后的 manifest Hash 已变化" }
             executionRepository.updateJob(job.id, SyncJobStatus.APPLYING)
-            installed = managedWriter.install(
-                ManagedRuleContainerWriteRequest(
-                    projectRoot = context.projectRoot,
-                    tool = operation.targetTool,
-                    targetPath = operation.targetPath,
-                    targetContent = payload.containerBytes,
-                    expectedPreviousContainerHash = operation.containerHash,
-                    expectedInstalledContainerHash = requireNotNull(operation.desiredContainerHash),
-                    manifestPath = manifestCodec.path(context.projectRoot),
-                    manifestContent = payload.manifestBytes,
-                    expectedPreviousManifestHash = operation.manifestHash,
-                    expectedInstalledManifestHash = requireNotNull(operation.desiredManifestHash),
-                    artifactName = operation.artifactName,
-                    backupBatchId = job.batchId,
-                    backupJobId = job.id,
-                    backupOperationId = record.id,
-                    backupProjectName = job.projectName,
-                ),
-                JournalManagedRuleObserver(executionRepository, listOf(record), listOf(operation)),
-            )
+            when (operation.managementMode) {
+                RuleTargetManagementMode.MANAGED_BLOCK -> {
+                    val payload = buildManagedRemovalPayload(operation, context)
+                    require(payload.containerHash == operation.desiredContainerHash) { "Rule 删除后的入口文件 Hash 已变化" }
+                    require(payload.manifestHash == operation.desiredManifestHash) { "Rule 删除后的 manifest Hash 已变化" }
+                    val installed = managedWriter.install(
+                        ManagedRuleContainerWriteRequest(
+                            projectRoot = context.projectRoot,
+                            tool = operation.targetTool,
+                            targetPath = operation.targetPath,
+                            targetContent = payload.containerBytes,
+                            expectedPreviousContainerHash = operation.containerHash,
+                            expectedInstalledContainerHash = requireNotNull(operation.desiredContainerHash),
+                            manifestPath = manifestCodec.path(context.subscription.projectId, context.projectRoot),
+                            manifestContent = payload.manifestBytes,
+                            expectedPreviousManifestHash = operation.manifestHash,
+                            expectedInstalledManifestHash = requireNotNull(operation.desiredManifestHash),
+                            artifactName = operation.artifactName,
+                            backupBatchId = job.batchId,
+                            backupJobId = job.id,
+                            backupOperationId = record.id,
+                            backupProjectName = job.projectName,
+                            manifestRoot = manifestBoundaryRoot(operation.manifestPath, context.projectRoot),
+                        ),
+                        JournalManagedRuleObserver(executionRepository, listOf(record), listOf(operation)),
+                    )
+                    writeResult = installed.targetResult()
+                    restoreInstalledFiles = { managedWriter.restore(context.projectRoot, installed) }
+                }
+                RuleTargetManagementMode.INDEPENDENT_FILE -> {
+                    if (operation.targetHash == null) {
+                        // 目标已被人工删除且可信基线仍在时，本次没有物理写入，只提交订阅清理。
+                        executionRepository.updateOperation(record.id, SyncExecutionStage.SKIPPED)
+                        writeResult = RuleFileWriteResult(operation.targetPath, null, null, REMOVED_TARGET_HASH)
+                    } else {
+                        val removed = writer.remove(
+                            RuleFileRemovalRequest(
+                                projectRoot = context.projectRoot,
+                                targetPath = operation.targetPath,
+                                expectedTargetHash = operation.targetHash,
+                                artifactName = operation.artifactName,
+                                backupBatchId = job.batchId,
+                                backupJobId = job.id,
+                                backupOperationId = record.id,
+                                backupProjectName = job.projectName,
+                            ),
+                            JournalRuleWriteObserver(executionRepository, record, REMOVED_TARGET_HASH),
+                        )
+                        writeResult = removed
+                        restoreInstalledFiles = { writer.restore(context.projectRoot, removed) }
+                    }
+                }
+                RuleTargetManagementMode.REFERENCED_GUIDANCE -> {
+                    val changes = buildReferencedRemovalChanges(operation, context, approval.agentsDraft)
+                    if (changes.isEmpty()) {
+                        executionRepository.updateOperation(record.id, SyncExecutionStage.SKIPPED)
+                        writeResult = RuleFileWriteResult(operation.targetPath, null, null, REMOVED_TARGET_HASH)
+                    } else {
+                        val backupDirectory = AppPaths.backupsDirectory()
+                            .resolve(job.batchId).resolve(job.id).resolve(record.id).resolve("referenced-rule-removal")
+                        val removed = referencedWriter.install(
+                            ReferencedRuleBundleWriteRequest(
+                                projectRoot = context.projectRoot,
+                                changes = changes,
+                                backupDirectory = backupDirectory,
+                                transactionId = record.id,
+                                additionalAllowedRoots = listOf(normalizedApplicationDataRoot),
+                            ),
+                            JournalReferencedRuleObserver(executionRepository, listOf(record), listOf(operation), changes),
+                        )
+                        writeResult = RuleFileWriteResult(
+                            targetPath = operation.targetPath,
+                            backupPath = removed.files.firstOrNull { it.targetPath == operation.targetPath }?.backupPath,
+                            previousHash = operation.targetHash,
+                            installedHash = REMOVED_TARGET_HASH,
+                        )
+                        restoreInstalledFiles = { referencedWriter.restore(removed) }
+                    }
+                }
+            }
             check(subscriptionRepository.removeSubscriptionById(operation.subscriptionId)) {
                 "Rule 订阅在删除提交前已变化，请重新预览"
             }
             subscriptionRemoved = true
             executionRepository.updateOperation(record.id, SyncExecutionStage.SUCCEEDED)
             executionRepository.updateJob(job.id, SyncJobStatus.SUCCEEDED, completed = true)
-            return RuleDeploymentRemovalResult(plan.projectId, operation.subscriptionId, installed.targetResult())
+            return RuleDeploymentRemovalResult(plan.projectId, operation.subscriptionId, requireNotNull(writeResult))
         } catch (error: Exception) {
             if (subscriptionRemoved) {
                 // 文件与订阅删除已经形成一致的新状态，不能因最终审计失败重新部署旧区块。
@@ -303,11 +379,10 @@ class RuleSyncExecutionService(
                 }.onFailure(error::addSuppressed)
                 throw error
             }
-            val rollbackError = installed?.let { result ->
+            val rollbackError = restoreInstalledFiles?.let { restore ->
                 runCatching {
                     executionRepository.updateOperation(record.id, SyncExecutionStage.ROLLING_BACK)
-                    val projectRoot = operation.targetPath.parent.toAbsolutePath().normalize()
-                    managedWriter.restore(projectRoot, result)
+                    restore()
                     executionRepository.updateOperation(record.id, SyncExecutionStage.ROLLED_BACK)
                 }.exceptionOrNull()
             }
@@ -317,7 +392,7 @@ class RuleSyncExecutionService(
                     executionRepository.updateJob(
                         job.id,
                         SyncJobStatus.RECOVERY_REQUIRED,
-                        "Rule 删除失败且双文件恢复未完成",
+                        "Rule 删除失败且项目文件恢复未完成",
                         completed = true,
                     )
                 }.onFailure(error::addSuppressed)
@@ -325,7 +400,7 @@ class RuleSyncExecutionService(
             }
             executionRepository.updateJob(
                 job.id,
-                if (installed == null) SyncJobStatus.FAILED else SyncJobStatus.ROLLED_BACK,
+                if (restoreInstalledFiles == null) SyncJobStatus.FAILED else SyncJobStatus.ROLLED_BACK,
                 error.message,
                 completed = true,
             )
@@ -379,7 +454,7 @@ class RuleSyncExecutionService(
                     targetContent = payload.containerBytes,
                     expectedPreviousContainerHash = operation.containerHash,
                     expectedInstalledContainerHash = requireNotNull(operation.desiredContainerHash),
-                    manifestPath = manifestCodec.path(context.projectRoot),
+                    manifestPath = manifestCodec.path(context.subscription.projectId, context.projectRoot),
                     manifestContent = payload.manifestBytes,
                     expectedPreviousManifestHash = operation.manifestHash,
                     expectedInstalledManifestHash = requireNotNull(operation.desiredManifestHash),
@@ -388,6 +463,7 @@ class RuleSyncExecutionService(
                     backupJobId = job.id,
                     backupOperationId = record.id,
                     backupProjectName = job.projectName,
+                    manifestRoot = manifestBoundaryRoot(operation.manifestPath, context.projectRoot),
                 ),
                 JournalManagedRuleObserver(executionRepository, listOf(record), listOf(operation)),
             )
@@ -548,6 +624,7 @@ class RuleSyncExecutionService(
                 changes = changes,
                 backupDirectory = backupDirectory,
                 transactionId = groupRecords.first().id,
+                additionalAllowedRoots = listOf(normalizedApplicationDataRoot),
             ),
             JournalReferencedRuleObserver(executionRepository, groupRecords, operations, changes),
         )
@@ -615,7 +692,7 @@ class RuleSyncExecutionService(
                 targetContent = payload.containerBytes,
                 expectedPreviousContainerHash = first.containerHash,
                 expectedInstalledContainerHash = requireNotNull(first.desiredContainerHash),
-                manifestPath = manifestCodec.path(firstContext.projectRoot),
+                manifestPath = manifestCodec.path(firstContext.subscription.projectId, firstContext.projectRoot),
                 manifestContent = payload.manifestBytes,
                 expectedPreviousManifestHash = first.manifestHash,
                 expectedInstalledManifestHash = requireNotNull(first.desiredManifestHash),
@@ -624,6 +701,7 @@ class RuleSyncExecutionService(
                 backupJobId = job.id,
                 backupOperationId = groupRecords.first().id,
                 backupProjectName = job.projectName,
+                manifestRoot = manifestBoundaryRoot(first.manifestPath, firstContext.projectRoot),
             ),
             JournalManagedRuleObserver(executionRepository, groupRecords, operations),
         )
@@ -650,8 +728,8 @@ class RuleSyncExecutionService(
         } else {
             byteArrayOf()
         }
-        val manifestPath = manifestCodec.path(firstContext.projectRoot)
-        val manifest = manifestCodec.read(firstContext.projectRoot)
+        val manifestPath = manifestCodec.path(firstContext.subscription.projectId, firstContext.projectRoot)
+        val manifest = readManifestForAuthorizedRebuild(firstContext, operations)
         val container = manifest.containers.firstOrNull {
             it.relativePath.equals(CODEX_AGENTS_RELATIVE_PATH, ignoreCase = true)
         }
@@ -748,6 +826,33 @@ class RuleSyncExecutionService(
         )
     }
 
+    /**
+     * 为已通过 [preflight] 精确授权的执行读取 manifest。
+     *
+     * 只有规划结果中的全部共享操作都明确标记为 `CONFLICT/UNMANAGED` 时，版本不兼容才按空清单重建；
+     * 调用到这里之前，执行预检已经验证每个订阅都包含在一次性接管授权中，并重新比较旧 manifest Hash。
+     * JSON 损坏、路径越界和 Hash 非法仍会原样抛出，不能借重建流程绕过内容安全校验。
+     *
+     * @param projectRoot 当前执行计划对应的已登记项目根目录。
+     * @param operations 同一物理 Rule Bundle 中经过预检的全部操作。
+     * @return 可用于生成当前 schema manifest 的旧清单；授权重建时为空清单。
+     */
+    private fun readManifestForAuthorizedRebuild(
+        context: SubscriptionPlanningContext,
+        operations: List<RuleSyncPlanOperation>,
+    ): RuleProjectManifest = try {
+        manifestCodec.read(context.subscription.projectId, context.projectRoot)
+    } catch (error: UnsupportedRuleManifestVersionException) {
+        require(operations.isNotEmpty() && operations.all { operation ->
+            operation.operationType == SyncOperationType.CONFLICT &&
+                operation.state == SyncState.UNMANAGED &&
+                operation.executionSupported
+        }) {
+            "Rule manifest 版本不兼容，但当前计划没有完整的重建授权"
+        }
+        RuleProjectManifest.EMPTY
+    }
+
     /** 内存字节的稳定 SHA-256；实际项目文件仍由写入器读回校验。 */
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
         .digest(bytes).joinToString("") { "%02x".format(it) }
@@ -771,7 +876,7 @@ class RuleSyncExecutionService(
             operation.artifactId to renderer.renderManagedBlock(document, operation.targetTool).bytes
         }
         val merged = managedBlockCodec.merge(original, bodies)
-        val manifest = manifestCodec.read(firstContext.projectRoot)
+        val manifest = readManifestForAuthorizedRebuild(firstContext, operations)
         val relativePath = firstContext.subscription.targetRelativePath.replace('\\', '/')
         val existing = manifest.containers.firstOrNull { it.relativePath.equals(relativePath, ignoreCase = true) }
         require(existing == null || existing.tool == first.targetTool) { "Rule manifest 中共享目标工具类型不一致" }
@@ -815,7 +920,7 @@ class RuleSyncExecutionService(
             byteArrayOf()
         }
         val removed = managedBlockCodec.remove(original, operation.artifactId)
-        val manifest = manifestCodec.read(context.projectRoot)
+        val manifest = manifestCodec.read(context.subscription.projectId, context.projectRoot)
         val relativePath = context.subscription.targetRelativePath.replace('\\', '/')
         val desiredContainers = manifest.containers.flatMap { container ->
             if (!container.relativePath.equals(relativePath, ignoreCase = true)) {
@@ -835,6 +940,110 @@ class RuleSyncExecutionService(
         )
     }
 
+    /**
+     * 按刚刚重规划的删除快照重新生成 Codex Guidance Bundle 变更。
+     *
+     * Guidance 使用 Bundle 的显式删除成员；AGENTS 只删除历史 Revision 能唯一还原的完整入口；manifest
+     * 只移除当前 artifact/subscription 对应条目。三个成员的最终 Hash 必须与确认窗口完全一致。
+     */
+    private fun buildReferencedRemovalChanges(
+        operation: RuleSyncPlanOperation,
+        context: SubscriptionPlanningContext,
+        agentsDraft: RuleProjectAgentsEditDraft? = null,
+    ): List<ReferencedRuleBundleFileChange> {
+        val agentsPath = context.projectRoot.resolve(CODEX_AGENTS_RELATIVE_PATH).toAbsolutePath().normalize()
+        val agentsExists = Files.isRegularFile(agentsPath, LinkOption.NOFOLLOW_LINKS)
+        val agentsBytes = if (agentsExists) Files.readAllBytes(agentsPath) else byteArrayOf()
+        val agentsHash = agentsBytes.takeIf { agentsExists }?.let(::sha256)
+        require(agentsHash == operation.containerHash) { "Codex AGENTS 辅助入口在删除执行前已变化" }
+        val agentsMutationBytes = agentsDraft?.let { draft ->
+            require(draft.projectId == context.subscription.projectId && draft.artifactId == operation.artifactId) {
+                "AGENTS.md 草稿与当前删除操作不匹配"
+            }
+            require(draft.agentsPath.toAbsolutePath().normalize() == agentsPath) { "AGENTS.md 草稿路径已变化" }
+            require(draft.expectedHash == agentsHash) { "AGENTS.md 在暂存后已被其它程序修改" }
+            val encoded = draft.content.toByteArray(Charsets.UTF_8)
+            require(sha256(encoded) == draft.contentHash) { "AGENTS.md 草稿内容身份无效" }
+            encoded
+        } ?: agentsBytes
+
+        val manifestPath = manifestCodec.path(context.subscription.projectId, context.projectRoot)
+        val manifest = manifestCodec.read(context.subscription.projectId, context.projectRoot)
+        val manifestHash = if (Files.isRegularFile(manifestPath, LinkOption.NOFOLLOW_LINKS)) {
+            fileHasher.hashFile(manifestPath)
+        } else {
+            null
+        }
+        require(manifestHash == operation.manifestHash) { "Codex Rule manifest 在删除执行前已变化" }
+        val container = manifest.containers.firstOrNull {
+            it.relativePath.equals(CODEX_AGENTS_RELATIVE_PATH, ignoreCase = true)
+        } ?: error("Codex Rule manifest 缺少 AGENTS 容器")
+        val entry = container.rules.firstOrNull { it.artifactId == operation.artifactId }
+            ?: error("Codex Rule manifest 缺少待删除条目：${operation.artifactName}")
+        require(entry.subscriptionId == operation.subscriptionId) { "Codex Rule manifest 订阅身份已变化" }
+        val relativePath = context.projectRoot.toAbsolutePath().normalize()
+            .relativize(operation.targetPath.toAbsolutePath().normalize()).joinToString("/")
+        val previousEntry = previousAgentsEntry(context, entry, relativePath)
+            ?: error("无法从历史 Revision 证明待删除的 AGENTS 入口")
+        val mutation = agentsEntryCodec.planRemoval(agentsMutationBytes.toString(Charsets.UTF_8), previousEntry)
+        require(mutation.type != com.ttxp.aisync.infrastructure.RuleAgentsMutationType.PRESERVE_MANUAL) {
+            mutation.warning ?: "AGENTS 入口无法安全删除"
+        }
+        val desiredAgentsBytes = mutation.desiredText.toByteArray(Charsets.UTF_8)
+        val desiredAgentsHash = desiredAgentsBytes.takeIf { agentsExists }?.let(::sha256)
+        require(desiredAgentsHash == operation.desiredContainerHash) { "Codex AGENTS 删除结果与预览不一致" }
+
+        val remainingRules = container.rules.filterNot { it.artifactId == operation.artifactId }
+        val desiredContainers = manifest.containers.flatMap { existing ->
+            if (!existing.relativePath.equals(CODEX_AGENTS_RELATIVE_PATH, ignoreCase = true)) listOf(existing)
+            else if (remainingRules.isEmpty()) emptyList()
+            else listOf(existing.copy(rules = remainingRules))
+        }
+        val encodedManifest = manifestCodec.encode(RuleProjectManifest(desiredContainers))
+        require(encodedManifest.contentHash == operation.desiredManifestHash) {
+            "Codex Rule manifest 删除结果与预览不一致"
+        }
+
+        return buildList {
+            if (operation.targetHash != null) {
+                add(
+                    ReferencedRuleBundleFileChange(
+                        role = ReferencedRuleBundleFileRole.GUIDANCE,
+                        targetPath = operation.targetPath,
+                        content = byteArrayOf(),
+                        expectedPreviousHash = operation.targetHash,
+                        expectedInstalledHash = REMOVED_TARGET_HASH,
+                        deleteTarget = true,
+                    ),
+                )
+            }
+            if (agentsHash != desiredAgentsHash) {
+                add(
+                    ReferencedRuleBundleFileChange(
+                        role = ReferencedRuleBundleFileRole.AGENTS,
+                        targetPath = agentsPath,
+                        content = desiredAgentsBytes,
+                        expectedPreviousHash = agentsHash,
+                        expectedInstalledHash = requireNotNull(desiredAgentsHash) {
+                            "AGENTS 不存在时不得生成删除写入"
+                        },
+                    ),
+                )
+            }
+            if (manifestHash != encodedManifest.contentHash) {
+                add(
+                    ReferencedRuleBundleFileChange(
+                        role = ReferencedRuleBundleFileRole.MANIFEST,
+                        targetPath = manifestPath,
+                        content = encodedManifest.bytes,
+                        expectedPreviousHash = manifestHash,
+                        expectedInstalledHash = encodedManifest.contentHash,
+                    ),
+                )
+            }
+        }
+    }
+
     /** 按迁移计划从空容器重新生成唯一受管区块和对应 manifest，避免保留旧正文造成重复。 */
     private fun buildLegacyMigrationPayload(
         operation: RuleSyncPlanOperation,
@@ -844,7 +1053,7 @@ class RuleSyncExecutionService(
         val document = codec.decode(Files.readAllBytes(canonical), canonical)
         val rendered = renderer.renderManagedBlock(document, operation.targetTool)
         val merged = managedBlockCodec.merge(byteArrayOf(), mapOf(operation.artifactId to rendered.bytes))
-        val manifest = manifestCodec.read(context.projectRoot)
+        val manifest = manifestCodec.read(context.subscription.projectId, context.projectRoot)
         val relativePath = context.subscription.targetRelativePath.replace('\\', '/')
         require(manifest.containers.none { it.relativePath.equals(relativePath, ignoreCase = true) }) {
             "旧协议迁移前 manifest 已出现同目标容器"
@@ -904,7 +1113,7 @@ class RuleSyncExecutionService(
         val missingContextRecords = records.filterNot { it.subscriptionId in contexts }
         if (missingContextRecords.isNotEmpty() &&
             missingContextRecords.size == records.size &&
-            canFinalizeCommittedRemoval(records)
+            canFinalizeCommittedRemoval(projectId, records)
         ) {
             val projectRoot = planningService.listProjects().firstOrNull { it.id == projectId }?.rootPath
                 ?: error("Rule 删除中断作业的项目已不存在，无法清理恢复路径")
@@ -959,15 +1168,37 @@ class RuleSyncExecutionService(
      * DELETE 的订阅已提交删除时，基线会随外键级联消失，因此改用双文件新 Hash 和 manifest 中不再包含
      * 旧 subscriptionId 证明提交完成。只有全部条件成立才补齐成功日志，否则转人工恢复。
      */
-    private fun canFinalizeCommittedRemoval(records: List<SyncExecutionRecord>): Boolean {
-        if (records.isEmpty() || records.any {
+    private fun canFinalizeCommittedRemoval(projectId: String, records: List<SyncExecutionRecord>): Boolean {
+        if (records.size != 1 || records.any {
                 it.operationType != SyncOperationType.DELETE ||
-                    it.ruleManagementMode != RuleTargetManagementMode.MANAGED_BLOCK ||
-                    it.stage !in setOf(SyncExecutionStage.VERIFIED, SyncExecutionStage.SUCCEEDED)
+                    it.stage !in setOf(SyncExecutionStage.VERIFIED, SyncExecutionStage.SUCCEEDED, SyncExecutionStage.SKIPPED)
             }) {
             return false
         }
         val first = records.first()
+        if (first.ruleManagementMode == RuleTargetManagementMode.INDEPENDENT_FILE) {
+            return !Files.exists(first.targetPath, LinkOption.NOFOLLOW_LINKS)
+        }
+        if (first.ruleManagementMode == RuleTargetManagementMode.REFERENCED_GUIDANCE) {
+            if (Files.exists(first.targetPath, LinkOption.NOFOLLOW_LINKS)) return false
+            val projectRoot = planningService.listProjects().firstOrNull { it.id == projectId }?.rootPath ?: return false
+            val agentsPath = projectRoot.resolve(CODEX_AGENTS_RELATIVE_PATH).toAbsolutePath().normalize()
+            val agentsHash = if (Files.isRegularFile(agentsPath, LinkOption.NOFOLLOW_LINKS)) {
+                runCatching { fileHasher.hashFile(agentsPath) }.getOrNull()
+            } else {
+                null
+            }
+            if (agentsHash != first.expectedContainerHash) return false
+            val manifestPath = first.manifestPath ?: return false
+            val manifestHash = first.desiredManifestHash ?: return false
+            if (!Files.isRegularFile(manifestPath, LinkOption.NOFOLLOW_LINKS) ||
+                runCatching { fileHasher.hashFile(manifestPath) }.getOrNull() != manifestHash
+            ) {
+                return false
+            }
+            val manifest = runCatching { manifestCodec.decode(Files.readAllBytes(manifestPath)) }.getOrNull() ?: return false
+            return manifest.containers.flatMap { it.rules }.none { it.subscriptionId == first.subscriptionId }
+        }
         val targetHash = first.expectedContainerHash ?: return false
         val manifestPath = first.manifestPath ?: return false
         val manifestHash = first.desiredManifestHash ?: return false
@@ -1160,11 +1391,12 @@ class RuleSyncExecutionService(
         }
     }
 
-    /** 删除引用 Bundle 使用稳定 operation ID 生成的同父 staging/rollback；只允许项目内精确路径。 */
+    /** 删除引用 Bundle 使用稳定 operation ID 生成的同父 staging/rollback；只允许项目或应用数据根内精确路径。 */
     private fun cleanupReferencedTemporaryPath(path: Path, projectRoot: Path, transactionId: String) {
+        val boundaryRoot = controlledRootFor(path, projectRoot)
         listOf("staging", "rollback").forEach { kind ->
             val temporary = path.resolveSibling(".${path.fileName}.ai-sync-$kind-$transactionId")
-            if (Files.exists(temporary, LinkOption.NOFOLLOW_LINKS)) safeFiles.deleteCreatedPath(temporary, projectRoot)
+            if (Files.exists(temporary, LinkOption.NOFOLLOW_LINKS)) safeFiles.deleteCreatedPath(temporary, boundaryRoot)
         }
     }
 
@@ -1176,21 +1408,22 @@ class RuleSyncExecutionService(
         installedHash: String?,
         backup: Path?,
     ) {
-        safeFiles.validateTarget(projectRoot, path)
+        val boundaryRoot = controlledRootFor(path, projectRoot)
+        safeFiles.validateTarget(boundaryRoot, path)
         val currentHash = if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) fileHasher.hashFile(path) else null
         require(currentHash == null || currentHash == oldHash || currentHash == installedHash) {
             "Rule 受管事务文件已被外部修改，拒绝自动恢复：$path"
         }
         if (currentHash == oldHash) return
         if (oldHash == null) {
-            if (currentHash != null) safeFiles.deleteCreatedPath(path, projectRoot)
-            safeFiles.deleteEmptyParents(path.parent, projectRoot)
+            if (currentHash != null) safeFiles.deleteCreatedPath(path, boundaryRoot)
+            safeFiles.deleteEmptyParents(path.parent, boundaryRoot)
             return
         }
         val verifiedBackup = backup?.takeIf { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }
             ?: error("Rule 受管中断恢复缺少持久化备份：$path")
         require(fileHasher.hashFile(verifiedBackup) == oldHash) { "Rule 受管中断备份 Hash 不一致：$path" }
-        if (currentHash != null) safeFiles.deleteCreatedPath(path, projectRoot)
+        if (currentHash != null) safeFiles.deleteCreatedPath(path, boundaryRoot)
         val staging = path.resolveSibling(".${path.fileName}.ai-sync-recovery-${UUID.randomUUID()}")
         Files.createDirectories(staging.parent)
         Files.copy(verifiedBackup, staging)
@@ -1262,7 +1495,7 @@ class RuleSyncExecutionService(
         }
     }
 
-    /** 删除不再需要的项目内 staging/rollback；持久化 backup 始终保留。 */
+    /** 删除不再需要的项目或应用数据目录 staging/rollback；持久化 backup 始终保留。 */
     private fun cleanupRecoveryPaths(record: SyncExecutionRecord, projectRoot: Path) {
         listOfNotNull(
             record.stagingPath,
@@ -1270,7 +1503,9 @@ class RuleSyncExecutionService(
             record.manifestStagingPath,
             record.manifestRollbackPath,
         ).forEach { path ->
-            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) safeFiles.deleteCreatedPath(path, projectRoot)
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                safeFiles.deleteCreatedPath(path, controlledRootFor(path, projectRoot))
+            }
         }
         if (record.ruleManagementMode == RuleTargetManagementMode.REFERENCED_GUIDANCE) {
             cleanupReferencedTemporaryPath(record.targetPath, projectRoot, record.id)
@@ -1278,6 +1513,26 @@ class RuleSyncExecutionService(
             record.manifestPath?.let { cleanupReferencedTemporaryPath(it, projectRoot, record.id) }
         }
     }
+
+    /**
+     * 返回精确文件所属的最窄受控根。
+     *
+     * 项目正文与 AGENTS 必须留在项目根；manifest 只能位于应用数据根。测试夹具仍可把 manifest
+     * 放在项目内，因此先匹配项目根。任何落在两者之外的日志路径都视为损坏数据并拒绝恢复。
+     */
+    private fun controlledRootFor(path: Path, projectRoot: Path): Path {
+        val normalizedPath = path.toAbsolutePath().normalize()
+        val normalizedProjectRoot = projectRoot.toAbsolutePath().normalize()
+        return when {
+            normalizedPath.startsWith(normalizedProjectRoot) -> normalizedProjectRoot
+            normalizedPath.startsWith(normalizedApplicationDataRoot) -> normalizedApplicationDataRoot
+            else -> error("Rule 恢复路径不属于项目或应用数据目录：$normalizedPath")
+        }
+    }
+
+    /** 解析计划中 manifest 的独立安全边界；旧测试计划缺少字段时回退项目根。 */
+    private fun manifestBoundaryRoot(manifestPath: Path?, projectRoot: Path): Path =
+        manifestPath?.let { controlledRootFor(it, projectRoot) } ?: projectRoot.toAbsolutePath().normalize()
 
     /** 在任何写入前重新生成计划并验证授权、目标、Revision 和 canonical 内容。 */
     private fun preflight(
@@ -1298,6 +1553,15 @@ class RuleSyncExecutionService(
             .mapTo(linkedSetOf(), RuleSyncPlanOperation::subscriptionId)
         require(approval.unmanagedOverwriteSubscriptionIds.all { it in eligibleTakeovers }) {
             "Rule 接管授权包含非 UNMANAGED 订阅"
+        }
+        val eligibleAgentsAppends = plan.operations
+            .filter(RuleSyncPlanOperation::auxiliaryAppendApprovalRequired)
+            .mapTo(linkedSetOf(), RuleSyncPlanOperation::subscriptionId)
+        require(approval.agentsAppendSubscriptionIds.all { it in eligibleAgentsAppends }) {
+            "AGENTS 追加授权包含当前无需追加的 Rule 订阅"
+        }
+        require(eligibleAgentsAppends.all { it in approval.agentsAppendSubscriptionIds }) {
+            "AGENTS 人工片段需要逐卡确认后才能在文件末尾追加中央入口"
         }
         require(plan.operations.all { operation ->
             operation.operationType in EXECUTABLE_OPERATIONS || operation.subscriptionId in approval.unmanagedOverwriteSubscriptionIds
@@ -1344,8 +1608,10 @@ class RuleSyncExecutionService(
             managementMode == other.managementMode &&
             containerHash == other.containerHash &&
             desiredContainerHash == other.desiredContainerHash &&
+            manifestPath == other.manifestPath &&
             manifestHash == other.manifestHash &&
             desiredManifestHash == other.desiredManifestHash &&
+            auxiliaryAppendApprovalRequired == other.auxiliaryAppendApprovalRequired &&
             executionSupported == other.executionSupported &&
             compatibility.allowed == other.compatibility.allowed
 
@@ -1574,6 +1840,11 @@ class RuleSyncExecutionService(
                 ReferencedRuleBundleFileRole.MANIFEST -> records.forEach {
                     repository.updateOperation(it.id, SyncExecutionStage.MANIFEST_INSTALLED, actualManifestHash = installedHash)
                 }
+                ReferencedRuleBundleFileRole.USER_MANIFEST,
+                ReferencedRuleBundleFileRole.CURSOR_PLUGIN_MANIFEST,
+                ReferencedRuleBundleFileRole.CURSOR_RULE,
+                ReferencedRuleBundleFileRole.CLAUDE_RULE,
+                -> error("项目级 Codex Bundle 观察器收到用户级 Rule 文件角色：${changes[index].role}")
             }
         }
 
@@ -1599,6 +1870,9 @@ class RuleSyncExecutionService(
         /** Codex 模块化 Guidance 的固定辅助入口。 */
         private const val CODEX_AGENTS_RELATIVE_PATH: String = "AGENTS.md"
 
+        /** 删除作业用空串持久化“目标不存在”，不会与合法 SHA-256 冲突。 */
+        private const val REMOVED_TARGET_HASH: String = ""
+
         private val EXECUTABLE_OPERATIONS = setOf(
             SyncOperationType.CREATE,
             SyncOperationType.UPDATE,
@@ -1609,23 +1883,45 @@ class RuleSyncExecutionService(
         fun createDefault(): RuleSyncExecutionService {
             val database = SqliteDatabase(AppPaths.databasePath())
             val subscriptions = SqliteSyncSubscriptionRepository(database)
+            val applicationDataRoot = AppPaths.dataDirectory()
+            val manifestCodec = RuleProjectManifestCodec(stateRoot = AppPaths.projectRuleStateDirectory())
             val planning = RuleSyncPlanningService(
                 projectRepository = SqliteProjectRepository(database),
                 centralArtifactRepository = SqliteCentralArtifactRepository(database),
                 subscriptionRepository = subscriptions,
+                manifestCodec = manifestCodec,
             )
             return RuleSyncExecutionService(
                 planningService = planning,
                 subscriptionRepository = subscriptions,
                 executionRepository = SqliteSyncExecutionRepository(database),
+                manifestCodec = manifestCodec,
+                applicationDataRoot = applicationDataRoot,
             )
         }
     }
 }
 
-/** 当前确认窗口产生的一次性 Rule 未受管接管授权，不持久化。 */
+/**
+ * 当前确认窗口产生的一次性 Rule 高风险授权，不持久化。
+ *
+ * @property unmanagedOverwriteSubscriptionIds 允许接管 UNMANAGED Rule 正文的订阅 ID。
+ * @property agentsAppendSubscriptionIds 允许保留人工 `AGENTS.md` 内容并在文件尾追加中央入口的订阅 ID；
+ * 不能用于覆盖 Guidance 正文，执行前必须重新规划仍命中相同追加条件。
+ */
 data class RuleSyncExecutionApproval(
     val unmanagedOverwriteSubscriptionIds: Set<String> = emptySet(),
+    val agentsAppendSubscriptionIds: Set<String> = emptySet(),
+)
+
+/**
+ * 项目级 Rule 删除的一次性授权。
+ *
+ * [agentsDraft] 只驻留当前确认会话，不能写入 SQLite 或日志；执行器会用它重新规划，并在首次写盘前
+ * 再次校验磁盘 `AGENTS.md` 仍等于草稿打开时的 Hash。
+ */
+data class RuleDeploymentRemovalApproval(
+    val agentsDraft: RuleProjectAgentsEditDraft? = null,
 )
 
 /** 项目级 Rule 执行成功结果；方法抛异常表示已回滚或需要人工恢复。 */
@@ -1635,7 +1931,7 @@ data class RuleSyncExecutionResult(
     val baselines: List<SyncBaseline>,
 )
 
-/** 一次受管 Rule 从项目移除成功后的安全摘要；不包含被删除的正文。 */
+/** 一次项目级 Rule 安全移除成功后的摘要；不包含被删除的正文。 */
 data class RuleDeploymentRemovalResult(
     val projectId: String,
     val removedSubscriptionId: String,

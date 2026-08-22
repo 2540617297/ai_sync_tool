@@ -1,6 +1,7 @@
 package com.ttxp.aisync.infrastructure
 
 import com.ttxp.aisync.domain.ToolType
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -8,6 +9,26 @@ import kotlin.test.assertFalse
 
 /** 验证项目 Rule manifest 的确定性、最小信息原则和路径安全。 */
 class RuleProjectManifestCodecTest {
+    /** 项目清单按稳定项目 ID 隔离到应用状态根，项目源码树不得参与路径计算。 */
+    @Test
+    fun `resolves manifest under application state by project id`() {
+        val temp = Files.createTempDirectory("rule-manifest-state")
+        try {
+            val stateRoot = temp.resolve("app-data/state/project-rules")
+            val projectRoot = temp.resolve("source-project")
+            val codec = RuleProjectManifestCodec(stateRoot = stateRoot)
+
+            assertEquals(
+                stateRoot.resolve("project-a/manifest.json").toAbsolutePath().normalize(),
+                codec.path("project-a", projectRoot),
+            )
+            assertFalse(codec.path("project-a", projectRoot).startsWith(projectRoot))
+            assertFailsWith<IllegalArgumentException> { codec.path("../project-a", projectRoot) }
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
     /** 相同逻辑清单无论传入顺序如何都生成相同字节和 Hash，并且不保存 Rule 正文。 */
     @Test
     fun `round trips deterministic manifest without rule body`() {
@@ -49,5 +70,32 @@ class RuleProjectManifestCodecTest {
             {"schemaVersion":1,"containers":[{"relativePath":"../AGENTS.md","tool":"CODEX","rules":[]}]}
         """.trimIndent().toByteArray()
         assertFailsWith<IllegalArgumentException> { codec.decode(invalid) }
+    }
+
+    /**
+     * 场景：项目清单由其它 schema 版本生成。
+     * 预期：编解码器抛出专用版本异常，使规划器可以只对该情况提供“备份并重建”，而路径、Hash 等
+     * 内容损坏仍继续使用普通解析异常硬阻断。
+     */
+    @Test
+    fun `reports unsupported schema with dedicated exception`() {
+        val invalid = """{"schemaVersion":2,"containers":[]}""".toByteArray()
+
+        val error = assertFailsWith<UnsupportedRuleManifestVersionException> {
+            RuleProjectManifestCodec().decode(invalid)
+        }
+
+        assertEquals(2, error.actualVersion)
+        assertEquals(1, error.supportedVersion)
+    }
+
+    /** 顶层结构损坏不是 schema 升级，必须保留为不可重建的普通解析错误。 */
+    @Test
+    fun `does not classify structural corruption as version upgrade`() {
+        val error = assertFailsWith<IllegalArgumentException> {
+            RuleProjectManifestCodec().decode("[]".toByteArray())
+        }
+
+        assertFalse(error is UnsupportedRuleManifestVersionException)
     }
 }

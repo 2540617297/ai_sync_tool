@@ -15,10 +15,45 @@ class ApplicationUpdateUiStateTest {
         val current = ApplicationVersion.parse("1.0.2")
         val latest = release("1.0.3")
 
-        assertFalse(hasAvailableApplicationUpdate(null))
-        assertFalse(hasAvailableApplicationUpdate(ApplicationUpdateCheckResult.UpToDate(current, release("1.0.2"))))
-        assertFalse(hasAvailableApplicationUpdate(ApplicationUpdateCheckResult.Failed(current, "模拟网络失败")))
-        assertTrue(hasAvailableApplicationUpdate(ApplicationUpdateCheckResult.UpdateAvailable(current, latest)))
+        assertFalse(shouldNotifyApplicationUpdate(null, ignoredVersion = null))
+        assertFalse(
+            shouldNotifyApplicationUpdate(
+                ApplicationUpdateCheckResult.UpToDate(current, release("1.0.2")),
+                ignoredVersion = null,
+            ),
+        )
+        assertFalse(
+            shouldNotifyApplicationUpdate(
+                ApplicationUpdateCheckResult.Failed(current, "模拟网络失败"),
+                ignoredVersion = null,
+            ),
+        )
+        assertTrue(
+            shouldNotifyApplicationUpdate(
+                ApplicationUpdateCheckResult.UpdateAvailable(current, latest),
+                ignoredVersion = null,
+            ),
+        )
+    }
+
+    /** 忽略仅压制当前及更低远端版本；后续更高正式版必须重新触发感叹号。 */
+    @Test
+    fun `ignored release stays quiet until a newer release is found`() {
+        val current = ApplicationVersion.parse("1.0.2")
+        val ignored = ApplicationVersion.parse("1.0.3")
+
+        assertFalse(
+            shouldNotifyApplicationUpdate(
+                ApplicationUpdateCheckResult.UpdateAvailable(current, release("1.0.3")),
+                ignored,
+            ),
+        )
+        assertTrue(
+            shouldNotifyApplicationUpdate(
+                ApplicationUpdateCheckResult.UpdateAvailable(current, release("1.0.4")),
+                ignored,
+            ),
+        )
     }
 
     /** 检查中拒绝第二个请求；无论成功或失败，只要释放门闩就允许用户重新检查。 */

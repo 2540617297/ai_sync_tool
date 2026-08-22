@@ -21,9 +21,11 @@ class DatabaseMigrator(
         Migration(1, "initial application schema", "/db/migration/V1__initial_schema.sql", "1.0.0"),
         Migration(2, "user skill sync audit", "/db/migration/V2__user_skill_sync_audit.sql", "1.0.2"),
         Migration(3, "user mcp sync audit", "/db/migration/V3__user_mcp_sync_audit.sql", "1.0.2"),
+        Migration(4, "user rule sync audit", "/db/migration/V4__user_rule_sync_audit.sql", "1.0.4"),
     ),
     private val baselines: List<DatabaseBaseline> = listOf(
         DatabaseBaseline(3, "application 1.0.2 complete schema", "/db/baseline/B3__app_1_0_2_full_schema.sql", "1.0.2"),
+        DatabaseBaseline(4, "application 1.0.4 complete schema", "/db/baseline/B4__app_1_0_4_full_schema.sql", "1.0.4"),
     ),
     private val installedByAppVersion: String = ApplicationVersionProvider().currentVersion().toString(),
 ) {

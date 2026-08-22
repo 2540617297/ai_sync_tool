@@ -64,7 +64,9 @@ import androidx.compose.ui.window.DialogWindow
 import androidx.compose.ui.window.rememberDialogState
 import com.ttxp.aisync.application.ApplicationUpdateService
 import com.ttxp.aisync.domain.ApplicationUpdateCheckResult
+import com.ttxp.aisync.domain.ApplicationVersion
 import com.ttxp.aisync.ui.update.ApplicationUpdatePanel
+import com.ttxp.aisync.ui.update.shouldNotifyApplicationUpdate
 import org.jetbrains.skia.Image as SkiaImage
 
 /** 指南卡片使用的中性描边，与主题中的 outlineVariant 保持同一灰阶。 */
@@ -224,9 +226,9 @@ internal val guideTutorials = listOf(
             GuideTutorialStep(
                 title = "核对差异并确认执行",
                 location = "同步中心 → 计划确认",
-                action = "先看顶部“可执行 / 冲突 / 待创建 / 本地修改”统计，再按 Skill、MCP、Rule 页签逐项核对目标路径、状态、警告和 Diff。取消勾选可排除执行项，“移除”只移出本次更新范围。全部无误后点击“执行本次计划”并完成最终确认。",
+                action = "先看顶部“本次执行 / 需确认覆盖 / 不可执行 / 无需执行”统计，再按 Skill、MCP、Rule 页签逐项核对目标路径、状态、警告和 Diff。橙色覆盖项必须逐卡授权，红色项不会执行；取消勾选可排除普通执行项，“移除”只移出本次更新范围。全部无误后执行已选项目并完成最终确认。",
                 result = "执行器会按订阅 ID 重新规划并复核 Hash；验证通过后先备份，再按协议安全写入。完成结果和失败摘要可在“操作日志”查看。",
-                caution = "LOCAL_MODIFIED 或 CONFLICT 默认不执行；只有明确放弃项目修改时才逐项勾选强制覆盖，证据不足仍保持阻断。",
+                caution = "所有覆盖默认不执行；只有橙色卡片允许逐项确认使用中央版本。红色卡片表示当前不可执行，绿色已同步项也不会计入执行成功。",
                 illustration = GuideIllustration.PLAN_REVIEW,
             ),
         ),
@@ -294,25 +296,16 @@ internal val guideTutorials = listOf(
  * 应用指南页。
  *
  * 页面只解释产品模型和安全流程，不读取数据库、不扫描项目、不创建订阅，也不提供会绕过业务页的
- * 快捷操作。教程点击只打开当前组合树中的只读说明窗口；更新日志复用根组件启动时取得的公开
- * GitHub Release 检查结果，不写项目或应用数据。
+ * 快捷操作。教程点击只打开当前组合树中的只读说明窗口；更新日志入口把打开意图交给根组件，确保
+ * 指南与全局更新感叹号复用同一个弹窗和会话状态。
  *
- * @param updateService 应用级更新检测服务，用于读取本地版本并展示最新正式 Release。
- * @param updateResult 当前进程共享的最近一次检查结果；可空表示后台检查尚未完成。
- * @param isUpdateChecking 是否已有启动或手动检查正在执行。
- * @param onUpdateCheckRequested 更新日志中用户请求重新检查时的根组件回调。
+ * @param onShowChangelog 用户点击“更新日志”时的根组件回调；本页面不自行持有第二份弹窗状态。
  */
 @Composable
-fun GuideScreen(
-    updateService: ApplicationUpdateService,
-    updateResult: ApplicationUpdateCheckResult?,
-    isUpdateChecking: Boolean,
-    onUpdateCheckRequested: () -> Unit,
-) {
+fun GuideScreen(onShowChangelog: () -> Unit) {
     var selectedTutorial by remember { mutableStateOf<GuideTutorial?>(null) }
     var allTutorialsVisible by remember { mutableStateOf(false) }
     var safetyDialogVisible by remember { mutableStateOf(false) }
-    var changelogDialogVisible by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -327,7 +320,7 @@ fun GuideScreen(
         )
         GuideResourceSection(
             onShowSafety = { safetyDialogVisible = true },
-            onShowChangelog = { changelogDialogVisible = true },
+            onShowChangelog = onShowChangelog,
         )
         Spacer(Modifier.height(8.dp))
     }
@@ -346,15 +339,6 @@ fun GuideScreen(
     }
     if (safetyDialogVisible) {
         SafetyBoundaryDialog(onDismiss = { safetyDialogVisible = false })
-    }
-    if (changelogDialogVisible) {
-        ChangelogDialog(
-            updateService = updateService,
-            updateResult = updateResult,
-            isUpdateChecking = isUpdateChecking,
-            onUpdateCheckRequested = onUpdateCheckRequested,
-            onDismiss = { changelogDialogVisible = false },
-        )
     }
 }
 
@@ -1150,19 +1134,19 @@ private fun GuideResourceSection(
 }
 
 /**
- * V1.0.3 安装包的内置更新摘要。
+ * V1.0.4 安装包的内置更新摘要。
  *
  * 版本号由 Gradle 生成资源在弹窗标题区展示，列表只描述本次能力变化，避免下一次改版本时标题与
  * 构建资源不一致。内容必须与根目录 `UpdateNotes.md` 的用户可见语义保持一致，但压缩为弹窗可读长度。
  */
 internal val guideReleaseNotes = listOf(
-    "证据完整的 Skill 本地修改与双边冲突可逐项选择强制使用中央版本；默认仍保持阻断。",
-    "强制覆盖继续绑定订阅 ID、实时 Hash、可信基线和文件 Diff，执行前重新规划并先备份。",
-    "Skill 与 Rule 左右 Diff 改为水平联动滚动，Skill 文件列表宽度可拖动调整。",
-    "项目级与用户级 MCP 计划可查看单 Server canonical Diff；其它 Server 不进入窗口但仍受整文件 Hash 保护。",
-    "Skill、MCP 和 Rule 制品库的刷新按钮新增“项目-全部刷新”入口，默认刷新语义保持不变。",
-    "应用进入主界面后会在后台检查最新正式版；发现新版时在“设置”显示提示，失败不阻断业务。",
-    "本版不包含数据库结构变更；已有 V1–V3 迁移和 B3 完整基线保持冻结。",
+    "新增中央 Rule 到 Codex、Cursor、Claude Code 用户级协议的规划、Diff、补偿写入与独立审计。",
+    "Cursor 用户 Rule 通过可配置名称的本地插件发布，不读写云端 Customize User Rules。",
+    "项目级 Codex Rule 移除可在安全阻断时暂存 AGENTS.md 修复草稿，最终与 Guidance 和 manifest 同事务提交。",
+    "Rule 计划会同时校验正文、辅助入口和 manifest；计划卡与完成提示按真实执行资格统计。",
+    "项目与用户 Rule 所有权状态统一收敛到应用数据目录，不再向宿主或项目目录写入私有状态子目录。",
+    "新版提示可忽略当前远端版本；只有检测到更高版本时才再次提醒。",
+    "数据库追加 V4 用户级 Rule 审计迁移和 B4 完整基线；已有 V1–V3 与 B3 继续冻结。",
 )
 
 /**
@@ -1172,17 +1156,27 @@ internal val guideReleaseNotes = listOf(
  * @param updateResult 根组件共享的最近一次启动或手动检查结果。
  * @param isUpdateChecking 是否已有检查正在执行，用于防止重复请求。
  * @param onUpdateCheckRequested 用户主动重新检查时的根组件回调。
+ * @param ignoredVersion 用户已经忽略的最高远端版本；用于决定是否仍展示忽略按钮。
+ * @param isIgnoringUpdate 是否正在原子保存忽略版本。
+ * @param ignoreUpdateError 忽略保存失败时的受限错误文本。
+ * @param onIgnoreUpdateRequested 用户点击忽略当前远端版本时的回调。
  * @param onDismiss 关闭弹窗的回调；不会修改版本状态或写入“已读”记录。
  */
 @Composable
-private fun ChangelogDialog(
+internal fun ChangelogDialog(
     updateService: ApplicationUpdateService,
     updateResult: ApplicationUpdateCheckResult?,
     isUpdateChecking: Boolean,
     onUpdateCheckRequested: () -> Unit,
+    ignoredVersion: ApplicationVersion?,
+    isIgnoringUpdate: Boolean,
+    ignoreUpdateError: String?,
+    onIgnoreUpdateRequested: (ApplicationVersion) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val currentVersion = remember(updateService) { updateService.currentVersionOrNull()?.toString() }
+    val availableUpdate = updateResult as? ApplicationUpdateCheckResult.UpdateAvailable
+    val canIgnoreCurrentUpdate = shouldNotifyApplicationUpdate(updateResult, ignoredVersion)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("更新日志") },
@@ -1218,9 +1212,35 @@ private fun ChangelogDialog(
                     isChecking = isUpdateChecking,
                     onCheckRequested = onUpdateCheckRequested,
                 )
+                if (availableUpdate != null && !canIgnoreCurrentUpdate && ignoredVersion != null) {
+                    Text(
+                        "已忽略 v${availableUpdate.release.version} 的更新提示；检测到更高版本时会再次提醒。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                ignoreUpdateError?.let { message ->
+                    Text(
+                        "忽略更新失败：$message",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
+        dismissButton = if (canIgnoreCurrentUpdate && availableUpdate != null) {
+            {
+                TextButton(
+                    onClick = { onIgnoreUpdateRequested(availableUpdate.release.version) },
+                    enabled = !isIgnoringUpdate && !isUpdateChecking,
+                ) {
+                    Text(if (isIgnoringUpdate) "正在忽略…" else "忽略当前版本更新")
+                }
+            }
+        } else {
+            null
+        },
     )
 }
 

@@ -75,6 +75,7 @@ const val MAX_HISTORY_RETENTION_DAYS: Int = 3650
  * @property skillRemovalAuditCount 将删除或清除备份引用的 Skill 移除终态审计数量。
  * @property userSkillSyncAuditCount 将删除或清除备份引用的用户级 Skill 同步终态审计数量。
  * @property userMcpSyncAuditCount 将删除或清除备份引用的用户级 MCP 同步终态审计数量。
+ * @property userRuleSyncAuditCount 将删除或清除备份引用的用户级 Rule 同步终态审计数量。
  * @property backupBatchCount 仅由上述候选记录引用、可以一并清除的备份批次目录数量。
  * @property reclaimableBytes 当前可识别备份批次占用的字节数；SQLite `VACUUM` 的收益不提前估算。
  * @property protectedRecordCount 因仍在处理或需要人工恢复而明确保留的记录数量。
@@ -88,6 +89,7 @@ data class ApplicationHistoryCleanupPreview(
     val skillRemovalAuditCount: Int,
     val userSkillSyncAuditCount: Int,
     val userMcpSyncAuditCount: Int,
+    val userRuleSyncAuditCount: Int,
     val backupBatchCount: Int,
     val reclaimableBytes: Long,
     val protectedRecordCount: Int,
@@ -96,7 +98,7 @@ data class ApplicationHistoryCleanupPreview(
     /** 是否至少存在一条数据库历史或一个可识别备份目录可清理。 */
     val hasClearableData: Boolean
         get() = syncJobCount + mcpRemovalAuditCount + skillRemovalAuditCount +
-            userSkillSyncAuditCount + userMcpSyncAuditCount + backupBatchCount > 0
+            userSkillSyncAuditCount + userMcpSyncAuditCount + userRuleSyncAuditCount + backupBatchCount > 0
 }
 
 /**
@@ -117,6 +119,8 @@ data class ApplicationHistoryCleanupResult(
     val skillRemovalAuditCount: Int,
     val userSkillSyncAuditCount: Int,
     val userMcpSyncAuditCount: Int,
+    /** 本次已删除或已清除备份引用的用户级 Rule 审计数量。 */
+    val userRuleSyncAuditCount: Int,
     val backupBatchCount: Int,
     val backupBytesReclaimed: Long,
     val databaseBytesReclaimed: Long,
@@ -155,6 +159,7 @@ class ApplicationHistoryCleanupService(
             skillRemovalAuditCount = candidates.skillAuditIds.size,
             userSkillSyncAuditCount = candidates.userSkillSyncAuditIds.size,
             userMcpSyncAuditCount = candidates.userMcpSyncAuditIds.size,
+            userRuleSyncAuditCount = candidates.userRuleSyncAuditIds.size,
             backupBatchCount = backupDirectories.size,
             reclaimableBytes = backupDirectories.sumOf(::directorySizeWithoutFollowingLinks),
             protectedRecordCount = candidates.protectedRecordCount,
@@ -237,6 +242,7 @@ class ApplicationHistoryCleanupService(
             skillRemovalAuditCount = candidates.skillAuditIds.size,
             userSkillSyncAuditCount = candidates.userSkillSyncAuditIds.size,
             userMcpSyncAuditCount = candidates.userMcpSyncAuditIds.size,
+            userRuleSyncAuditCount = candidates.userRuleSyncAuditIds.size,
             backupBatchCount = moved.size,
             backupBytesReclaimed = if (Files.exists(quarantine, LinkOption.NOFOLLOW_LINKS)) 0L else backupBytes,
             databaseBytesReclaimed = (databaseBytesBeforeVacuum - databaseBytesAfterVacuum).coerceAtLeast(0L),
@@ -297,6 +303,10 @@ class ApplicationHistoryCleanupService(
             connection, "user_mcp_sync_audit", cutoff, requireBackupReference,
         )
         val userMcpIds = userMcpRows.mapTo(linkedSetOf()) { row -> row.first }
+        val userRuleRows = terminalUserConfigurationSyncAudits(
+            connection, "user_rule_sync_audit", cutoff, requireBackupReference,
+        )
+        val userRuleIds = userRuleRows.mapTo(linkedSetOf()) { row -> row.first }
         val protectedSyncCount = scalarCount(
             connection,
             "SELECT COUNT(*) FROM sync_job WHERE status NOT IN ('SUCCEEDED', 'FAILED', 'ROLLED_BACK', 'REVERTED')",
@@ -304,7 +314,8 @@ class ApplicationHistoryCleanupService(
         val protectedAuditCount = scalarCount(connection, "SELECT COUNT(*) FROM mcp_removal_audit WHERE status = 'STARTED'") +
             scalarCount(connection, "SELECT COUNT(*) FROM skill_removal_audit WHERE status = 'STARTED'") +
             scalarCount(connection, "SELECT COUNT(*) FROM user_skill_sync_audit WHERE status = 'STARTED'") +
-            scalarCount(connection, "SELECT COUNT(*) FROM user_mcp_sync_audit WHERE status = 'STARTED'")
+            scalarCount(connection, "SELECT COUNT(*) FROM user_mcp_sync_audit WHERE status = 'STARTED'") +
+            scalarCount(connection, "SELECT COUNT(*) FROM user_rule_sync_audit WHERE status = 'STARTED'")
         val dateRetainedRecordCount = if (cutoff == null) {
             0
         } else {
@@ -312,7 +323,8 @@ class ApplicationHistoryCleanupService(
                 countRecentTerminalRows(connection, "mcp_removal_audit", cutoff) +
                 countRecentTerminalRows(connection, "skill_removal_audit", cutoff) +
                 countRecentTerminalRows(connection, "user_skill_sync_audit", cutoff) +
-                countRecentTerminalRows(connection, "user_mcp_sync_audit", cutoff)
+                countRecentTerminalRows(connection, "user_mcp_sync_audit", cutoff) +
+                countRecentTerminalRows(connection, "user_rule_sync_audit", cutoff)
         }
         val candidateSyncIds = syncJobs.mapTo(linkedSetOf()) { it.first }
         val preservedSyncBatchIds = connection.createStatement().use { statement ->
@@ -357,19 +369,35 @@ class ApplicationHistoryCleanupService(
                 }
             }
         }
+        val preservedUserRuleBatchIds = connection.createStatement().use { statement ->
+            val sql = if (request.mode == ApplicationHistoryCleanupMode.ALL_BACKUPS) {
+                "SELECT id, batch_id FROM user_rule_sync_audit WHERE status = 'STARTED'"
+            } else {
+                "SELECT id, batch_id FROM user_rule_sync_audit"
+            }
+            statement.executeQuery(sql).use { result ->
+                buildSet {
+                    while (result.next()) {
+                        if (result.getString("id") !in userRuleIds) add(result.getString("batch_id"))
+                    }
+                }
+            }
+        }
         return CleanupCandidates(
             request = request,
             cutoff = cutoff,
             syncJobIds = syncJobIds,
             candidateBatchIds = (
                 syncJobs.map { it.second } + mcpIds + skillIds + userSkillRows.map { it.second } +
-                    userMcpRows.map { it.second }
+                    userMcpRows.map { it.second } + userRuleRows.map { it.second }
                 ).toSet(),
-            preservedBatchIds = preservedSyncBatchIds + preservedUserSkillBatchIds + preservedUserMcpBatchIds,
+            preservedBatchIds = preservedSyncBatchIds + preservedUserSkillBatchIds + preservedUserMcpBatchIds +
+                preservedUserRuleBatchIds,
             mcpAuditIds = mcpIds,
             skillAuditIds = skillIds,
             userSkillSyncAuditIds = userSkillIds,
             userMcpSyncAuditIds = userMcpIds,
+            userRuleSyncAuditIds = userRuleIds,
             syncExecutionCount = syncExecutionCount,
             protectedRecordCount = protectedSyncCount + protectedAuditCount,
             dateRetainedRecordCount = dateRetainedRecordCount,
@@ -402,7 +430,7 @@ class ApplicationHistoryCleanupService(
         cutoff: Instant?,
         requireBackupReference: Boolean,
     ): List<Pair<String, String>> {
-        require(table in setOf("user_skill_sync_audit", "user_mcp_sync_audit")) {
+        require(table in setOf("user_skill_sync_audit", "user_mcp_sync_audit", "user_rule_sync_audit")) {
             "不支持的用户级同步审计表：$table"
         }
         val sql = buildString {
@@ -423,7 +451,7 @@ class ApplicationHistoryCleanupService(
         require(
             table in setOf(
                 "sync_job", "mcp_removal_audit", "skill_removal_audit",
-                "user_skill_sync_audit", "user_mcp_sync_audit",
+                "user_skill_sync_audit", "user_mcp_sync_audit", "user_rule_sync_audit",
             ),
         ) {
             "不支持的历史表：$table"
@@ -505,6 +533,13 @@ class ApplicationHistoryCleanupService(
                     )
                     deleteIds(
                         connection,
+                        table = "user_rule_sync_audit",
+                        ids = candidates.userRuleSyncAuditIds,
+                        terminalCondition = "status IN ('SUCCEEDED', 'FAILED')",
+                        cutoff = candidates.cutoff,
+                    )
+                    deleteIds(
+                        connection,
                         table = "mcp_removal_audit",
                         ids = candidates.mcpAuditIds,
                         terminalCondition = "status IN ('SUCCEEDED', 'FAILED')",
@@ -535,6 +570,7 @@ class ApplicationHistoryCleanupService(
         verifyIds(connection, "skill_removal_audit", candidates.skillAuditIds, candidates.cutoff)
         verifyIds(connection, "user_skill_sync_audit", candidates.userSkillSyncAuditIds, candidates.cutoff)
         verifyIds(connection, "user_mcp_sync_audit", candidates.userMcpSyncAuditIds, candidates.cutoff)
+        verifyIds(connection, "user_rule_sync_audit", candidates.userRuleSyncAuditIds, candidates.cutoff)
         candidates.candidateBatchIds.forEach { batchId ->
             connection.prepareStatement(
                 "SELECT COUNT(*) FROM sync_job WHERE batch_id = ? AND status NOT IN ('SUCCEEDED', 'FAILED', 'ROLLED_BACK', 'REVERTED')",
@@ -561,6 +597,15 @@ class ApplicationHistoryCleanupService(
                 statement.executeQuery().use { result ->
                     result.next()
                     require(result.getInt(1) == 0) { "用户级 MCP 历史批次状态在清理期间发生变化：$batchId" }
+                }
+            }
+            connection.prepareStatement(
+                "SELECT COUNT(*) FROM user_rule_sync_audit WHERE batch_id = ? AND status = 'STARTED'",
+            ).use { statement ->
+                statement.setString(1, batchId)
+                statement.executeQuery().use { result ->
+                    result.next()
+                    require(result.getInt(1) == 0) { "用户级 Rule 历史批次状态在清理期间发生变化：$batchId" }
                 }
             }
         }
@@ -610,6 +655,7 @@ class ApplicationHistoryCleanupService(
         clearAuditBackupPaths(connection, "skill_removal_audit", candidates.skillAuditIds)
         clearAuditBackupPaths(connection, "user_skill_sync_audit", candidates.userSkillSyncAuditIds)
         clearAuditBackupPaths(connection, "user_mcp_sync_audit", candidates.userMcpSyncAuditIds)
+        clearAuditBackupPaths(connection, "user_rule_sync_audit", candidates.userRuleSyncAuditIds)
     }
 
     /** 表名来自封闭白名单；每个终态审计只把已失效的备份路径置空，保留其它审计事实。 */
@@ -617,6 +663,7 @@ class ApplicationHistoryCleanupService(
         require(
             table in setOf(
                 "mcp_removal_audit", "skill_removal_audit", "user_skill_sync_audit", "user_mcp_sync_audit",
+                "user_rule_sync_audit",
             ),
         ) {
             "不支持的独立审计表：$table"
@@ -637,7 +684,7 @@ class ApplicationHistoryCleanupService(
         require(
             table in setOf(
                 "sync_job", "mcp_removal_audit", "skill_removal_audit",
-                "user_skill_sync_audit", "user_mcp_sync_audit",
+                "user_skill_sync_audit", "user_mcp_sync_audit", "user_rule_sync_audit",
             ),
         ) {
             "不支持的历史表：$table"
@@ -663,7 +710,9 @@ class ApplicationHistoryCleanupService(
     /** 返回封闭表对应的稳定终态 SQL，禁止调用方自行拼接其它状态集合。 */
     private fun terminalConditionFor(table: String): String = when (table) {
         "sync_job" -> "status IN ('SUCCEEDED', 'FAILED', 'ROLLED_BACK', 'REVERTED')"
-        "mcp_removal_audit", "skill_removal_audit", "user_skill_sync_audit", "user_mcp_sync_audit" ->
+        "mcp_removal_audit", "skill_removal_audit", "user_skill_sync_audit", "user_mcp_sync_audit",
+        "user_rule_sync_audit",
+        ->
             "status IN ('SUCCEEDED', 'FAILED')"
         else -> error("不支持的历史表：$table")
     }
@@ -713,6 +762,7 @@ class ApplicationHistoryCleanupService(
         val skillAuditIds: Set<String>,
         val userSkillSyncAuditIds: Set<String>,
         val userMcpSyncAuditIds: Set<String>,
+        val userRuleSyncAuditIds: Set<String>,
         val syncExecutionCount: Int,
         val protectedRecordCount: Int,
         val dateRetainedRecordCount: Int,

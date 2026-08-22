@@ -11,6 +11,8 @@ import com.ttxp.aisync.domain.UserSkillSyncAuditRecord
 import com.ttxp.aisync.domain.UserSkillSyncAuditStatus
 import com.ttxp.aisync.domain.UserMcpSyncAuditRecord
 import com.ttxp.aisync.domain.UserMcpSyncAuditStatus
+import com.ttxp.aisync.domain.UserRuleSyncAuditRecord
+import com.ttxp.aisync.domain.UserRuleSyncAuditStatus
 import com.ttxp.aisync.domain.RecoveryRunSummary
 import com.ttxp.aisync.domain.RecoveryAttentionSnapshot
 import com.ttxp.aisync.domain.SyncExecutionResult
@@ -33,6 +35,8 @@ import com.ttxp.aisync.infrastructure.database.SyncExecutionRepository
 import com.ttxp.aisync.infrastructure.database.UserSkillSyncAuditRepository
 import com.ttxp.aisync.infrastructure.database.SqliteUserMcpSyncAuditRepository
 import com.ttxp.aisync.infrastructure.database.UserMcpSyncAuditRepository
+import com.ttxp.aisync.infrastructure.database.SqliteUserRuleSyncAuditRepository
+import com.ttxp.aisync.infrastructure.database.UserRuleSyncAuditRepository
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
@@ -51,6 +55,10 @@ enum class DiagnosticStorageLocation {
     REGISTRY_HISTORY_DIRECTORY,
     REGISTRY_TRASH_DIRECTORY,
     BACKUPS_DIRECTORY,
+    /** 用户级 Codex/Cursor Rule 的所有权清单与同步安全状态。 */
+    USER_RULE_STATE_DIRECTORY,
+    /** 按稳定项目 ID 隔离的项目 Rule manifest 根目录。 */
+    PROJECT_RULE_STATE_DIRECTORY,
 }
 
 /**
@@ -84,6 +92,7 @@ class OperationsDashboardService(
     private val skillRemovalAuditRepository: SkillRemovalAuditRepository = SkillRemovalAuditRepository.NONE,
     private val userSkillSyncAuditRepository: UserSkillSyncAuditRepository = UserSkillSyncAuditRepository.NONE,
     private val userMcpSyncAuditRepository: UserMcpSyncAuditRepository = UserMcpSyncAuditRepository.NONE,
+    private val userRuleSyncAuditRepository: UserRuleSyncAuditRepository = UserRuleSyncAuditRepository.NONE,
     private val folderOpener: LocalFolderOpener = LocalFolderOpener(),
     private val backupRoot: Path = AppPaths.backupsDirectory(),
     private val now: () -> Instant = Instant::now,
@@ -105,8 +114,10 @@ class OperationsDashboardService(
         // 单批超过上限时，较早的 FAILED/STARTED 会被截掉，进而把不完整批次误报为成功。
         val userSkillHistory = loadRecentUserSkillHistory(historyLimit)
         val userMcpHistory = loadRecentUserMcpHistory(historyLimit)
+        val userRuleHistory = loadRecentUserRuleHistory(historyLimit)
         val userAttention = loadUserAuditAttention()
-        val recentCandidates = syncHistory + removalHistory + skillRemovalHistory + userSkillHistory + userMcpHistory
+        val recentCandidates = syncHistory + removalHistory + skillRemovalHistory + userSkillHistory + userMcpHistory +
+            userRuleHistory
         // 未完成用户级操作属于比普通终态历史更重要的人工核对证据。先为它们保留展示名额，再统一按
         // 时间排序；这样即使随后产生大量成功批次，旧 STARTED 仍不会从操作日志中静默消失。
         val attentionIds = userAttention.mapTo(mutableSetOf()) { item -> item.job.id }
@@ -160,6 +171,12 @@ class OperationsDashboardService(
             toUserMcpHistoryItem(userMcpSyncAuditRepository.listByBatchId(batchId))
         }
 
+    /** 按最近批次身份加载用户级 Rule 的完整多工具审计。 */
+    private fun loadRecentUserRuleHistory(limit: Int): List<SyncJobHistoryItem> =
+        userRuleSyncAuditRepository.listRecentBatchIds(limit).map { batchId ->
+            toUserRuleHistoryItem(userRuleSyncAuditRepository.listByBatchId(batchId))
+        }
+
     /**
      * 加载用户级 Skill/MCP 中仍含 STARTED 的完整批次，投影为只读人工关注项。
      *
@@ -173,7 +190,10 @@ class OperationsDashboardService(
         val userMcpAttention = userMcpSyncAuditRepository.listStartedBatchIds(MAX_JOB_LIMIT).map { batchId ->
             toUserMcpHistoryItem(userMcpSyncAuditRepository.listByBatchId(batchId))
         }.filter { item -> item.job.status == SyncJobStatus.RECOVERY_REQUIRED }
-        return (userSkillAttention + userMcpAttention).sortedBy { item -> item.job.createdAt }
+        val userRuleAttention = userRuleSyncAuditRepository.listStartedBatchIds(MAX_JOB_LIMIT).map { batchId ->
+            toUserRuleHistoryItem(userRuleSyncAuditRepository.listByBatchId(batchId))
+        }.filter { item -> item.job.status == SyncJobStatus.RECOVERY_REQUIRED }
+        return (userSkillAttention + userMcpAttention + userRuleAttention).sortedBy { item -> item.job.createdAt }
     }
 
     /** 把作业头与按执行顺序保存的操作日志组合成界面模型。 */
@@ -431,6 +451,66 @@ class OperationsDashboardService(
         return SyncJobHistoryItem(job, operations)
     }
 
+    /**
+     * 将用户级 Rule 批次投影到统一操作历史。
+     *
+     * Codex/Cursor 多文件协议仍显示一条“制品 × 工具”操作；备份目录可供人工浏览，但该投影不授予
+     * 项目历史回滚能力。STARTED 只能显示 RECOVERY_REQUIRED，禁止根据主要正文 Hash 猜测辅助文件终态。
+     */
+    private fun toUserRuleHistoryItem(records: List<UserRuleSyncAuditRecord>): SyncJobHistoryItem {
+        require(records.isNotEmpty()) { "用户级 Rule 同步审计批次不能为空" }
+        val batchId = records.first().batchId
+        require(records.all { it.batchId == batchId }) { "用户级 Rule 同步审计批次身份不一致" }
+        val status = when {
+            records.any { it.status == UserRuleSyncAuditStatus.STARTED } -> SyncJobStatus.RECOVERY_REQUIRED
+            records.any { it.status == UserRuleSyncAuditStatus.FAILED } -> SyncJobStatus.FAILED
+            else -> SyncJobStatus.SUCCEEDED
+        }
+        val job = com.ttxp.aisync.domain.SyncJob(
+            id = "$batchId:user-rule",
+            batchId = batchId,
+            projectId = USER_ENVIRONMENT_ID,
+            projectName = USER_ENVIRONMENT_NAME,
+            planId = USER_RULE_SYNC_PLAN_ID,
+            status = status,
+            createdAt = records.minOf(UserRuleSyncAuditRecord::createdAt),
+            completedAt = records.mapNotNull(UserRuleSyncAuditRecord::completedAt).maxOrNull()
+                .takeIf { status != SyncJobStatus.RECOVERY_REQUIRED },
+            errorMessage = if (status == SyncJobStatus.RECOVERY_REQUIRED) {
+                "用户级 Rule 同步审计未全部进入终态，请核对目标协议文件与备份目录。"
+            } else records.firstOrNull { it.errorMessage != null }?.errorMessage,
+            artifactType = com.ttxp.aisync.domain.ArtifactType.RULE,
+        )
+        val operations = records.map { audit ->
+            val stage = when (audit.status) {
+                UserRuleSyncAuditStatus.STARTED -> SyncExecutionStage.RECOVERY_REQUIRED
+                UserRuleSyncAuditStatus.SUCCEEDED -> if (
+                    audit.operationType == com.ttxp.aisync.domain.SyncOperationType.NO_CHANGE
+                ) SyncExecutionStage.SKIPPED else SyncExecutionStage.SUCCEEDED
+                UserRuleSyncAuditStatus.FAILED -> SyncExecutionStage.FAILED
+            }
+            SyncExecutionRecord(
+                id = audit.id,
+                jobId = job.id,
+                subscriptionId = "user-rule-sync-audit:${audit.id}",
+                artifactName = audit.ruleName,
+                activeVersionId = audit.activeVersionId,
+                operationType = audit.operationType,
+                targetPath = audit.targetPath,
+                expectedCentralHash = audit.expectedCentralHash,
+                expectedTargetHash = audit.expectedTargetHash,
+                stage = stage,
+                backupPath = audit.backupPath,
+                rollbackPath = null,
+                stagingPath = null,
+                actualTargetHash = audit.actualTargetHash,
+                errorMessage = audit.errorMessage,
+                rollbackMetadataCaptured = false,
+            )
+        }
+        return SyncJobHistoryItem(job, operations)
+    }
+
     /** 把作业级和操作级持久化状态展开成统一日志条目，供 UI 按时间线排障。 */
     private fun toOperationLogs(item: SyncJobHistoryItem): List<OperationLogEntry> {
         val job = item.job
@@ -580,6 +660,8 @@ class OperationsDashboardService(
             DiagnosticStorageLocation.REGISTRY_HISTORY_DIRECTORY -> AppPaths.registryHistoryDirectory()
             DiagnosticStorageLocation.REGISTRY_TRASH_DIRECTORY -> AppPaths.registryTrashDirectory()
             DiagnosticStorageLocation.BACKUPS_DIRECTORY -> AppPaths.backupsDirectory()
+            DiagnosticStorageLocation.USER_RULE_STATE_DIRECTORY -> AppPaths.userRuleStateDirectory()
+            DiagnosticStorageLocation.PROJECT_RULE_STATE_DIRECTORY -> AppPaths.projectRuleStateDirectory()
         }.toAbsolutePath().normalize()
         val requestedExists = Files.exists(requestedPath)
         val preferredDirectory = when (location) {
@@ -605,6 +687,16 @@ class OperationsDashboardService(
      * 任何分支都不会把用户输入或被篡改的数据库路径直接作为可打开目录。
      */
     fun openBatchBackupDirectory(batchId: String): Path {
+        val userRuleSyncBackups = userRuleSyncAuditRepository.listByBatchId(batchId)
+            .mapNotNull(UserRuleSyncAuditRecord::backupPath)
+        if (userRuleSyncBackups.isNotEmpty()) {
+            val batchDirectory = SyncBackupLayout.batchDirectory(backupRoot, batchId)
+            userRuleSyncBackups.forEach { backup -> validateSkillRemovalBackupDirectory(batchDirectory, backup) }
+            require(Files.isDirectory(batchDirectory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                "用户级 Rule 同步备份批次目录不存在：$batchDirectory"
+            }
+            return folderOpener.openFolderFor(batchDirectory)
+        }
         val userMcpSyncRecords = userMcpSyncAuditRepository.listByBatchId(batchId)
         val userMcpSyncBackups = userMcpSyncRecords.mapNotNull(UserMcpSyncAuditRecord::backupPath)
         if (userMcpSyncBackups.isNotEmpty()) {
@@ -684,6 +776,7 @@ class OperationsDashboardService(
                 skillRemovalAuditRepository = SqliteSkillRemovalAuditRepository(database),
                 userSkillSyncAuditRepository = SqliteUserSkillSyncAuditRepository(database),
                 userMcpSyncAuditRepository = SqliteUserMcpSyncAuditRepository(database),
+                userRuleSyncAuditRepository = SqliteUserRuleSyncAuditRepository(database),
             )
         }
 
@@ -692,6 +785,7 @@ class OperationsDashboardService(
         private const val USER_ENVIRONMENT_NAME = "当前用户环境"
         private const val USER_SKILL_SYNC_PLAN_ID = "user-skill-sync"
         private const val USER_MCP_SYNC_PLAN_ID = "user-mcp-sync"
+        private const val USER_RULE_SYNC_PLAN_ID = "user-rule-sync"
         private const val USER_MCP_HASH_NOT_PERSISTED = "not-persisted-for-secret-safety"
     }
 }

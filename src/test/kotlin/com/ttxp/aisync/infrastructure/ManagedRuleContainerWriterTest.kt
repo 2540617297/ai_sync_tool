@@ -24,23 +24,26 @@ class ManagedRuleContainerWriterTest {
             Files.writeString(target, "# Project local\n\nKeep this section.\n")
             val blockCodec = ManagedRuleBlockCodec()
             val merged = blockCodec.merge(Files.readAllBytes(target), mapOf("rule-a" to "# Central A\n".toByteArray()))
-            val manifestCodec = RuleProjectManifestCodec()
+            val applicationDataRoot = Files.createDirectories(temp.resolve("app-data"))
+            val stateRoot = applicationDataRoot.resolve("state/project-rules")
+            val manifestCodec = RuleProjectManifestCodec(stateRoot = stateRoot)
             val encodedManifest = manifestCodec.encode(testManifest(merged.blockHashes.getValue("rule-a")))
             val previousTargetHash = FileHasher().hashFile(target)
             val writer = ManagedRuleContainerWriter(backupRoot = temp.resolve("backups"))
 
             val result = writer.install(
                 ManagedRuleContainerWriteRequest(
-                    project,
-                    ToolType.CODEX,
-                    target,
-                    merged.bytes,
-                    previousTargetHash,
-                    merged.contentHash,
-                    manifestCodec.path(project),
-                    encodedManifest.bytes,
-                    null,
-                    encodedManifest.contentHash,
+                    projectRoot = project,
+                    tool = ToolType.CODEX,
+                    targetPath = target,
+                    targetContent = merged.bytes,
+                    expectedPreviousContainerHash = previousTargetHash,
+                    expectedInstalledContainerHash = merged.contentHash,
+                    manifestPath = manifestCodec.path("project-a", project),
+                    manifestContent = encodedManifest.bytes,
+                    expectedPreviousManifestHash = null,
+                    expectedInstalledManifestHash = encodedManifest.contentHash,
+                    manifestRoot = applicationDataRoot,
                 ),
             )
 
@@ -49,6 +52,7 @@ class ManagedRuleContainerWriterTest {
             assertEquals(encodedManifest.contentHash, FileHasher().hashFile(result.manifestPath))
             assertTrue(Files.isRegularFile(result.backupDirectory.resolve("target.before")))
             assertFalse(Files.exists(result.backupDirectory.resolve("manifest.before")))
+            assertFalse(Files.exists(project.resolve(".ai-sync-tool")))
 
             writer.restore(project, result)
             assertEquals("# Project local\n\nKeep this section.\n", Files.readString(target))

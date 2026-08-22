@@ -1510,6 +1510,46 @@ class CentralArtifactServiceTest {
         }
     }
 
+    /**
+     * 场景：用户在制品库 Rule 的“用户级发现”二级框选择一个 Claude 模块化 Rule 导入。
+     *
+     * 预期：服务重新扫描标准用户目录并复核实时指纹，把正文保存为中央 Revision；原用户文件保持
+     * 不变，也不会创建项目来源关系。扫描后再修改文件时，旧来源引用必须拒绝导入。
+     */
+    @Test
+    fun `imports a validated user rule into central revisions`() {
+        val temp = Files.createTempDirectory("ai-sync-user-rule-import-test")
+        try {
+            val userHome = Files.createDirectories(temp.resolve("user"))
+            val ruleFile = userHome.resolve(".claude/rules/review.md")
+            Files.createDirectories(ruleFile.parent)
+            val content = "# Review\n\nUse immutable values.\n"
+            Files.writeString(ruleFile, content)
+            val source = UserEnvironmentDiscoveryService(userHome).scan().artifacts.single {
+                it.type == ArtifactType.RULE && it.path == ruleFile
+            }
+            val service = CentralArtifactService(
+                repository = SqliteCentralArtifactRepository(SqliteDatabase(temp.resolve("data/sync.db"))),
+                storage = CentralRegistryStorage(temp.resolve("registry")),
+            )
+
+            val imported = service.importUserRule(source, userHome)
+
+            assertEquals(ArtifactImportChange.CREATED_REVISION, imported.change)
+            assertEquals("review", imported.artifact.name)
+            assertEquals(content, Files.readString(ruleFile))
+            assertEquals(content, service.listManagedRules().single().activeContent?.document?.commonBody)
+
+            Files.writeString(ruleFile, "# Changed after scan\n")
+            val stale = assertFailsWith<IllegalStateException> {
+                service.importUserRule(source, userHome)
+            }
+            assertTrue(stale.message.orEmpty().contains("重新扫描"))
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
+
     private fun createProject(root: Path, skillName: String, body: String): Path {
         Files.createDirectories(root)
         Files.writeString(root.resolve("pom.xml"), "<project />")

@@ -37,7 +37,11 @@ class OperationHistoryRollbackService(
     private val mover: AtomicPathMover = NioAtomicPathMover,
     private val backupRoot: Path = AppPaths.backupsDirectory(),
     private val folderOpener: LocalFolderOpener = LocalFolderOpener(),
+    /** 项目 Rule manifest 所属的第二安全边界。 */
+    applicationDataRoot: Path = AppPaths.dataDirectory(),
 ) {
+    private val normalizedApplicationDataRoot = applicationDataRoot.toAbsolutePath().normalize()
+
     /**
      * 撤销一次操作日志批次中的全部成功项目作业。
      *
@@ -328,7 +332,7 @@ class OperationHistoryRollbackService(
         }
     }
 
-    /** 单路径恢复前同时验证项目边界、当前新 Hash 和旧备份 Hash。 */
+    /** 单路径恢复前同时验证项目或应用数据边界、当前新 Hash 和旧备份 Hash。 */
     private fun validatePathRestore(
         record: SyncExecutionRecord,
         projectRoot: Path,
@@ -337,7 +341,7 @@ class OperationHistoryRollbackService(
         backup: Path?,
         target: Path = record.targetPath,
     ) {
-        safeFiles.validateTarget(projectRoot, target)
+        safeFiles.validateTarget(controlledRootFor(target, projectRoot), target)
         requireNotNull(newHash) { "成功日志缺少安装后 Hash：${record.artifactName}" }
         validateCurrentHash(target, projectRoot, newHash, oldHash)
         validateBackup(oldHash, backup)
@@ -353,7 +357,7 @@ class OperationHistoryRollbackService(
 
     /** 写盘前现场必须仍等于该成功操作最终安装的版本；用户后续修改一律阻断。 */
     private fun validateCurrentHash(target: Path, projectRoot: Path, newHash: String?, oldHash: String? = null) {
-        safeFiles.validateTarget(projectRoot, target)
+        safeFiles.validateTarget(controlledRootFor(target, projectRoot), target)
         val currentHash = if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) fileHasher.hash(target) else null
         require(newHash != null && currentHash in setOf(newHash, oldHash)) {
             "目标在同步成功后已变化，拒绝用历史备份覆盖：$target"
@@ -376,7 +380,7 @@ class OperationHistoryRollbackService(
         manifest: Boolean = false,
     ) {
         val target = targetPath.toAbsolutePath().normalize()
-        safeFiles.validateTarget(projectRoot, target)
+        safeFiles.validateTarget(controlledRootFor(target, projectRoot), target)
         val token = "${job.id.take(8)}-${record.id.take(8)}${if (manifest) "-manifest" else ""}"
         val staging = target.resolveSibling(".${target.fileName}.ai-sync-history-staging-$token")
         val rollback = target.resolveSibling(".${target.fileName}.ai-sync-history-new-$token")
@@ -433,9 +437,26 @@ class OperationHistoryRollbackService(
                     target.resolveSibling(".${target.fileName}.ai-sync-history-staging-$token"),
                     target.resolveSibling(".${target.fileName}.ai-sync-history-new-$token"),
                 ).forEach { path ->
-                    if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) safeFiles.deleteCreatedPath(path, projectRoot)
+                    if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                        safeFiles.deleteCreatedPath(path, controlledRootFor(path, projectRoot))
+                    }
                 }
             }
+        }
+    }
+
+    /**
+     * 历史回滚只接受项目文件或应用数据中的项目 manifest。
+     *
+     * 先匹配项目根以兼容测试夹具；任何超出这两个精确根的数据库路径都按日志损坏处理。
+     */
+    private fun controlledRootFor(path: Path, projectRoot: Path): Path {
+        val normalizedPath = path.toAbsolutePath().normalize()
+        val normalizedProjectRoot = projectRoot.toAbsolutePath().normalize()
+        return when {
+            normalizedPath.startsWith(normalizedProjectRoot) -> normalizedProjectRoot
+            normalizedPath.startsWith(normalizedApplicationDataRoot) -> normalizedApplicationDataRoot
+            else -> error("历史回滚路径不属于项目或应用数据目录：$normalizedPath")
         }
     }
 

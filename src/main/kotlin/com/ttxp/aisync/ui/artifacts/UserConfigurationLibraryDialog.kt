@@ -37,6 +37,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindow
 import androidx.compose.ui.window.rememberDialogState
 import com.ttxp.aisync.application.CentralUserMcpSyncState
+import com.ttxp.aisync.application.CentralUserRuleSyncState
+import com.ttxp.aisync.application.CentralUserRuleSyncTarget
 import com.ttxp.aisync.domain.ArtifactType
 import com.ttxp.aisync.domain.McpEnvFileImportPlan
 import com.ttxp.aisync.domain.McpEnvFileValueChoice
@@ -68,7 +70,7 @@ private val UserConfigurationSourceSlotHeight = 58.dp
  * 导入对象冒充项目副本。本窗口只消费 [UserConfigurationArtifactGroup] 运行期快照，让用户看见
  * 同名 Skill/MCP 的逻辑聚合结果，并在每行保留全部真实工具与物理来源。MCP 允许用户对一个明确
  * 物理来源执行“导入”；应用服务会重新验证标准用户路径并只导入目标 Server，不创建虚拟项目。
- * Rule 按用户环境聚合服务的约束继续保持物理路径隔离。
+ * Rule 同样按明确物理来源导入，但继续保持路径隔离，禁止按同名跨工具猜测等价性。
  *
  * MCP 行只显示扫描服务提供的 transport 与告警数量等安全摘要，不读取配置正文、不展示 SecretRef
  * 对应值，也不计算整个用户 MCP 文件 Hash。
@@ -86,8 +88,12 @@ private val UserConfigurationSourceSlotHeight = 58.dp
  * 决策时为空。计划只能在本 DialogWindow 的组合树中打开，确保原生 owner 为用户级发现窗口。
  * @param mcpUserSyncStatesByNormalizedName 中央规范化名称到三工具用户级状态的只读快照；只用于
  * 禁用已同步来源，不携带 Hash、配置正文或密钥。
+ * @param ruleUserSyncTargetsByNormalizedName 中央规范化名称到三工具 Rule 协议目标的只读快照；状态
+ * 来自目标渲染与多文件规划，不比较物理文件 Hash 和中央 canonical Hash。
  * @param onRefresh 请求重新扫描用户环境。实际 IO 必须由上层应用服务执行。
- * @param onImportMcp MCP 页签的来源级导入回调；其它类型传 `null`，窗口不会展示导入按钮。
+ * @param onImportMcp MCP 页签的来源级导入回调；其它类型传 `null`。
+ * @param onImportRule Rule 页签的来源级导入回调；其它类型传 `null`。回调只传来源引用，服务层仍需
+ * 重新扫描用户标准位置并复核实时 Hash。
  * @param onOpenSourceFolder MCP/Rule 来源级“打开文件夹”回调；必须绑定当前物理来源。
  * @param onViewSource MCP/Rule 来源级“查看”回调；父级负责加载受约束的有界只读正文。
  * @param onCompareSource MCP/Rule 来源级“对比”回调；父级实时校验来源并与中央 ACTIVE 比较。
@@ -106,8 +112,10 @@ internal fun UserConfigurationLibraryDialog(
     sourceErrorMessage: String?,
     pendingMcpEnvFilePlan: McpEnvFileImportPlan?,
     mcpUserSyncStatesByNormalizedName: Map<String, Map<ToolType, CentralUserMcpSyncState>>,
+    ruleUserSyncTargetsByNormalizedName: Map<String, Map<ToolType, CentralUserRuleSyncTarget>>,
     onRefresh: () -> Unit,
     onImportMcp: ((UserConfigurationArtifact) -> Unit)?,
+    onImportRule: ((UserConfigurationArtifact) -> Unit)?,
     onOpenSourceFolder: ((UserConfigurationArtifact) -> Unit)?,
     onViewSource: ((UserConfigurationArtifact) -> Unit)?,
     onCompareSource: ((UserConfigurationArtifact) -> Unit)?,
@@ -117,7 +125,11 @@ internal fun UserConfigurationLibraryDialog(
 ) {
     var query by remember(artifactType) { mutableStateOf("") }
     val visibleGroups = filterUserConfigurationLibraryGroups(groups, artifactType, query)
-    val showImportActions = artifactType == ArtifactType.MCP && onImportMcp != null
+    val showImportActions = when (artifactType) {
+        ArtifactType.MCP -> onImportMcp != null
+        ArtifactType.RULE -> onImportRule != null
+        ArtifactType.SKILL -> false
+    }
     // Rule 与 MCP 都提供来源级安全动作；Skill 保持现有副本归集交互，不在此表重复操作列。
     val showSourceActions = artifactType in setOf(ArtifactType.MCP, ArtifactType.RULE)
 
@@ -143,7 +155,7 @@ internal fun UserConfigurationLibraryDialog(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            "同名 Skill/MCP 跨工具合并；物理来源、所属工具和路径在同一行完整保留。",
+                            userConfigurationDialogDescription(artifactType),
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -221,7 +233,9 @@ internal fun UserConfigurationLibraryDialog(
                                         group = group,
                                         isImporting = isImporting,
                                         mcpUserSyncStatesByNormalizedName = mcpUserSyncStatesByNormalizedName,
+                                        ruleUserSyncTargetsByNormalizedName = ruleUserSyncTargetsByNormalizedName,
                                         onImportMcp = onImportMcp,
+                                        onImportRule = onImportRule,
                                         onOpenSourceFolder = onOpenSourceFolder,
                                         onViewSource = onViewSource,
                                         onCompareSource = onCompareSource,
@@ -331,6 +345,7 @@ private fun UserConfigurationHeader(text: String, modifier: Modifier) {
  * @param group 当前逻辑配置及全部物理来源。
  * @param isImporting 是否正在导入任一 MCP；为 true 时禁用全部来源操作。
  * @param mcpUserSyncStatesByNormalizedName 当前中央 ACTIVE 与各工具用户级 Server 的比较结论。
+ * @param ruleUserSyncTargetsByNormalizedName 当前中央 ACTIVE 与各工具用户级 Rule 协议目标及比较结论。
  * @param onImportMcp MCP 来源级导入回调；其它类型为空。
  * @param onOpenSourceFolder 打开当前来源文件所在目录的回调。
  * @param onViewSource 查看当前来源正文的回调。
@@ -343,7 +358,9 @@ private fun UserConfigurationLibraryRow(
     group: UserConfigurationArtifactGroup,
     isImporting: Boolean,
     mcpUserSyncStatesByNormalizedName: Map<String, Map<ToolType, CentralUserMcpSyncState>>,
+    ruleUserSyncTargetsByNormalizedName: Map<String, Map<ToolType, CentralUserRuleSyncTarget>>,
     onImportMcp: ((UserConfigurationArtifact) -> Unit)?,
+    onImportRule: ((UserConfigurationArtifact) -> Unit)?,
     onOpenSourceFolder: ((UserConfigurationArtifact) -> Unit)?,
     onViewSource: ((UserConfigurationArtifact) -> Unit)?,
     onCompareSource: ((UserConfigurationArtifact) -> Unit)?,
@@ -380,12 +397,13 @@ private fun UserConfigurationLibraryRow(
         }
         Column(Modifier.weight(USER_CONFIGURATION_SUMMARY_WEIGHT)) {
             group.sources.forEach { source ->
+                val ruleAction = userRuleImportAction(source, ruleUserSyncTargetsByNormalizedName)
                 Box(
                     modifier = Modifier.fillMaxWidth().height(UserConfigurationSourceSlotHeight),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     Text(
-                        userConfigurationSourceSafeSummary(group.type, source),
+                        userConfigurationSourceSafeSummary(group.type, source, ruleAction.state),
                         fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
@@ -397,7 +415,8 @@ private fun UserConfigurationLibraryRow(
         if (showSourceActions) {
             Column(Modifier.weight(USER_CONFIGURATION_ACTION_WEIGHT)) {
                 group.sources.forEach { source ->
-                    val action = userMcpImportAction(source, mcpUserSyncStatesByNormalizedName)
+                    val mcpAction = userMcpImportAction(source, mcpUserSyncStatesByNormalizedName)
+                    val ruleAction = userRuleImportAction(source, ruleUserSyncTargetsByNormalizedName)
                     Box(
                         modifier = Modifier.fillMaxWidth().height(UserConfigurationSourceSlotHeight),
                         contentAlignment = Alignment.Center,
@@ -430,12 +449,31 @@ private fun UserConfigurationLibraryRow(
                             ) { Text("对比", fontSize = 10.sp) }
                             if (showImportActions) {
                                 OutlinedButton(
-                                    onClick = { onImportMcp?.invoke(source) },
-                                    enabled = !isImporting && action.enabled && onImportMcp != null,
+                                    onClick = {
+                                        when (group.type) {
+                                            ArtifactType.MCP -> onImportMcp?.invoke(source)
+                                            ArtifactType.RULE -> onImportRule?.invoke(source)
+                                            ArtifactType.SKILL -> Unit
+                                        }
+                                    },
+                                    enabled = !isImporting && when (group.type) {
+                                        ArtifactType.MCP -> mcpAction.enabled && onImportMcp != null
+                                        ArtifactType.RULE -> ruleAction.enabled && onImportRule != null
+                                        ArtifactType.SKILL -> false
+                                    },
                                     modifier = Modifier.weight(1f),
                                     contentPadding = PaddingValues(horizontal = 4.dp),
                                 ) {
-                                    Text(if (isImporting) "导入中…" else action.label, fontSize = 10.sp)
+                                    Text(
+                                        if (isImporting) {
+                                            "导入中…"
+                                        } else if (group.type == ArtifactType.RULE) {
+                                            ruleAction.label
+                                        } else {
+                                            mcpAction.label
+                                        },
+                                        fontSize = 10.sp,
+                                    )
                                 }
                             }
                         }
@@ -450,6 +488,13 @@ private fun UserConfigurationLibraryRow(
 internal data class UserMcpImportAction(
     val enabled: Boolean,
     val label: String,
+)
+
+/** Rule 来源导入按钮及其协议状态；状态为空表示中央无同名 ACTIVE，仍允许普通导入。 */
+internal data class UserRuleImportAction(
+    val enabled: Boolean,
+    val label: String,
+    val state: CentralUserRuleSyncState?,
 )
 
 /**
@@ -476,6 +521,40 @@ internal fun userMcpImportAction(
         sourceStates.any { state -> state == CentralUserMcpSyncState.DIFFERENT } ->
             UserMcpImportAction(enabled = true, label = "导入更新")
         else -> UserMcpImportAction(enabled = true, label = "导入")
+    }
+}
+
+/**
+ * 根据中央 Rule 面向来源工具的真实用户级协议状态生成导入动作。
+ *
+ * `SYNCED` 表示正文和辅助协议文件都一致；`PENDING_UPDATE` 表示正文已一致但 AGENTS、manifest 或
+ * ownership 待修复，两者都不应再次把目标文件导回中央。只有正文确实不同才显示“导入更新”。
+ * 状态缺失、中央未生效或目标不是中央受管位置时保留普通导入，服务层仍会重新验证来源和实时 Hash。
+ */
+internal fun userRuleImportAction(
+    source: UserConfigurationArtifact,
+    targetsByNormalizedName: Map<String, Map<ToolType, CentralUserRuleSyncTarget>>,
+): UserRuleImportAction {
+    if (source.type != ArtifactType.RULE) {
+        return UserRuleImportAction(enabled = false, label = "不可导入", state = null)
+    }
+    val targets = targetsByNormalizedName[source.name.trim().lowercase(Locale.ROOT)].orEmpty()
+    val normalizedSourcePath = source.path.toAbsolutePath().normalize()
+    val sourceStates = source.tools.mapNotNull { tool ->
+        targets[tool]?.takeIf { target ->
+            target.targetPath?.toAbsolutePath()?.normalize() == normalizedSourcePath
+        }?.state
+    }
+    val primaryState = sourceStates.singleOrNull()
+    return when {
+        sourceStates.isNotEmpty() && sourceStates.all { state -> state == CentralUserRuleSyncState.SYNCED } ->
+            UserRuleImportAction(enabled = false, label = "已同步", state = primaryState)
+        sourceStates.isNotEmpty() && sourceStates.all { state ->
+            state in setOf(CentralUserRuleSyncState.SYNCED, CentralUserRuleSyncState.PENDING_UPDATE)
+        } -> UserRuleImportAction(enabled = false, label = "正文已同步", state = primaryState)
+        sourceStates.any { state -> state == CentralUserRuleSyncState.DIFFERENT } ->
+            UserRuleImportAction(enabled = true, label = "导入更新", state = primaryState)
+        else -> UserRuleImportAction(enabled = true, label = "导入", state = primaryState)
     }
 }
 
@@ -523,15 +602,35 @@ private fun UserConfigurationSourceDetails(source: UserConfigurationArtifact) {
 internal fun userConfigurationSourceSafeSummary(
     artifactType: ArtifactType,
     source: UserConfigurationArtifact,
+    ruleState: CentralUserRuleSyncState? = null,
 ): String = when (artifactType) {
     ArtifactType.MCP -> {
         val transport = source.metadata["mcp.transport"] ?: "UNKNOWN"
         val warningCount = source.metadata["mcp.warningCount"] ?: "0"
         "$transport · 告警 $warningCount"
     }
-    ArtifactType.SKILL,
-    ArtifactType.RULE,
-    -> source.contentFingerprint?.take(12) ?: "未生成指纹"
+    ArtifactType.SKILL -> source.contentFingerprint?.let { "SHA-256 ${it.take(12)}" } ?: "未生成指纹"
+    ArtifactType.RULE -> {
+        val protocolSummary = when (ruleState) {
+            CentralUserRuleSyncState.SYNCED -> "协议内容已同步"
+            CentralUserRuleSyncState.PENDING_UPDATE -> "正文已同步，入口待修复"
+            CentralUserRuleSyncState.DIFFERENT -> "与中央正文不同"
+            CentralUserRuleSyncState.PENDING_CREATE -> "中央目标待创建"
+            CentralUserRuleSyncState.UNSUPPORTED -> "目标协议不支持"
+            CentralUserRuleSyncState.UNAVAILABLE -> "协议状态不可判断"
+            CentralUserRuleSyncState.INACTIVE -> "中央 Rule 未生效"
+            null -> "未关联中央 Rule"
+        }
+        val fingerprint = source.contentFingerprint?.let { "原文件 SHA-256 ${it.take(12)}" } ?: "无法读取原文件"
+        "$protocolSummary · $fingerprint"
+    }
+}
+
+/** 根据页签说明真实聚合和操作语义，避免 Rule 窗口继续显示只适用于 MCP 的提示。 */
+internal fun userConfigurationDialogDescription(artifactType: ArtifactType): String = when (artifactType) {
+    ArtifactType.SKILL -> "同名 Skill 跨工具合并；物理目录、所属工具和内容指纹完整保留。"
+    ArtifactType.MCP -> "同名 MCP 跨工具合并；每个 Server 来源可独立查看、对比并导入中央库。"
+    ArtifactType.RULE -> "同名 Rule 按物理来源隔离；每个文件可独立查看、对比并导入中央库。"
 }
 
 /** 扫描问题只展示文件名与脱敏消息，最多三条，避免长路径挤压主列表。 */

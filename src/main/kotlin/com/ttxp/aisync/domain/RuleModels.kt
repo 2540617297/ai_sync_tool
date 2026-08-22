@@ -606,6 +606,11 @@ data class RuleSyncPlanOperation(
     val manifestHash: String? = null,
     /** 期望写入的 manifest Hash；独立文件模式为 null。 */
     val desiredManifestHash: String? = null,
+    /**
+     * 项目 Rule 所有权清单的绝对路径；受管区块和 Codex 引用模式指向应用数据目录中的项目隔离状态，
+     * 独立文件模式为空。路径本身参与执行前安全快照，禁止执行器根据目标文件反向猜测。
+     */
+    val manifestPath: Path? = null,
     /** 当前版本是否已具备安全执行协议；false 时 UI 只允许预览，不得调用旧整文件执行器。 */
     val executionSupported: Boolean = true,
     /** 当前项目正文到期望正文的有限逐行预览；规划失败、无法取得正文时为空。 */
@@ -618,6 +623,13 @@ data class RuleSyncPlanOperation(
      * 真正的 TOCTOU 安全门仍使用 [containerHash] 与 [desiredContainerHash]。
      */
     val auxiliaryContainerDiff: RuleContentDiff? = null,
+    /**
+     * 当前 Codex 入口只能通过“保留人工现场并在 AGENTS.md 末尾追加”恢复。
+     *
+     * 该标记只描述辅助入口动作，不授权覆盖 Guidance 正文。混合计划必须把它展示为橙色逐卡确认，
+     * 执行器也必须收到同一订阅 ID 的一次性授权并在写入前重新规划复核。
+     */
+    val auxiliaryAppendApprovalRequired: Boolean = false,
 )
 
 /**

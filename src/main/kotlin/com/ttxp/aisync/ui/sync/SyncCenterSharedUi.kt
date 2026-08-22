@@ -357,6 +357,11 @@ internal fun SyncPlanConfirmationWindow(
     onDismiss: () -> Unit,
     windowTitle: String = "只读 $artifactLabel 同步计划",
     showScopeFacts: Boolean = true,
+    /** 底部主按钮文案；混合计划用它展示真正会进入执行器的项目数量。 */
+    confirmButtonLabel: String = "执行本次计划",
+    /** 最终确认遮罩说明；调用方可明确列出不会执行的计划类别。 */
+    finalConfirmationText: String =
+        "确认后将按当前勾选范围执行同步。执行器仍会重新规划、校验 Hash、备份并在失败时回滚。",
     footerConfirmation: @Composable () -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -442,7 +447,7 @@ internal fun SyncPlanConfirmationWindow(
                         enabled = !isBusy && confirmEnabled,
                         onClick = { showFinalExecutionConfirmation = true },
                     ) {
-                        Text(if (isBusy) "执行中" else "执行本次计划")
+                        Text(if (isBusy) "执行中" else confirmButtonLabel)
                     }
                 }
             }
@@ -469,7 +474,7 @@ internal fun SyncPlanConfirmationWindow(
                         ) {
                             Text("是否执行", fontSize = 18.sp, fontWeight = FontWeight.Bold)
                             Text(
-                                "确认后将按当前勾选范围执行同步。执行器仍会重新规划、校验 Hash、备份并在失败时回滚。",
+                                finalConfirmationText,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontSize = 11.sp,
                             )

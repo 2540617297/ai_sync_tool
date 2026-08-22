@@ -63,9 +63,15 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindow
 import androidx.compose.ui.window.rememberDialogState
 import com.ttxp.aisync.application.CentralArtifactService
+import com.ttxp.aisync.application.CentralUserConfigurationSyncService
+import com.ttxp.aisync.application.CentralUserRuleSyncState
 import com.ttxp.aisync.application.ProjectWorkspaceService
 import com.ttxp.aisync.application.RuleSyncExecutionService
 import com.ttxp.aisync.application.RuleSyncPlanningService
+import com.ttxp.aisync.application.RuleDeploymentRemovalApproval
+import com.ttxp.aisync.application.RuleProjectAgentsEditDraft
+import com.ttxp.aisync.application.RuleProjectAgentsEditSnapshot
+import com.ttxp.aisync.application.RuleProjectAgentsEditorService
 import com.ttxp.aisync.application.RuleTargetPathPolicy
 import com.ttxp.aisync.domain.ArtifactType
 import com.ttxp.aisync.domain.ArtifactImportChange
@@ -96,6 +102,9 @@ import com.ttxp.aisync.ui.components.AppContextMenuItem
 import com.ttxp.aisync.ui.components.AppContextMenuTone
 import com.ttxp.aisync.ui.components.DEFAULT_RIGHT_DETAIL_FRACTION
 import com.ttxp.aisync.ui.components.ResizableHorizontalTable
+import com.ttxp.aisync.ui.sync.ruleRemovalBlockingMessage
+import com.ttxp.aisync.ui.sync.canEditAgentsForRuleRemoval
+import com.ttxp.aisync.ui.sync.RuleProjectAgentsEditorDialog
 import com.ttxp.aisync.ui.components.ResizableRightDetailLayout
 import com.ttxp.aisync.ui.components.ResizableTableHeaderCell
 import com.ttxp.aisync.ui.components.rememberResizableTableColumnState
@@ -155,10 +164,12 @@ internal data class RuleProjectReference(
 /**
  * 新版 Rule 中央管理纵向切片。
  *
- * 页面只展示中央逻辑制品，不平铺各项目中的相同副本；项目数量来自启用订阅聚合。所有文件和数据库
+ * 页面只展示中央逻辑制品，不平铺各项目中的相同副本；项目数量来自最近项目扫描缓存。所有文件和数据库
  * 操作都切换到 IO 调度器，文件选择器只负责返回用户明确选择的路径。同步按钮仍只导航到同步中心，
  * 不在本页面修改项目文件。
  *
+ * @param centralUserSyncService 中央到用户级的只读规划服务；主表通过它检查三端 Rule 正文、加载入口
+ * 和所有权清单，刷新期间不会创建审计或写入用户文件。
  * @param userConfigurationCount 当前用户环境中保持物理路径隔离的 Rule 数量，仅用于入口提示。
  * @param onUserConfigurationsRequested 打开用户级 Rule 发现窗口；由制品库根页面提供运行期快照。
  * @param isActive Rule 页签当前是否可见。隐藏页签只标记快照失效，重新显示后再读取数据库，避免
@@ -171,6 +182,7 @@ internal data class RuleProjectReference(
 @Composable
 fun ManagedRuleLibraryContent(
     service: CentralArtifactService,
+    centralUserSyncService: CentralUserConfigurationSyncService,
     syncPlanningService: RuleSyncPlanningService,
     syncExecutionService: RuleSyncExecutionService,
     projectWorkspaceService: ProjectWorkspaceService,
@@ -187,6 +199,10 @@ fun ManagedRuleLibraryContent(
     modifier: Modifier = Modifier,
 ) {
     var rules by remember { mutableStateOf<List<ManagedRuleLibraryItem>>(emptyList()) }
+    var userSyncStatesByArtifact by remember {
+        mutableStateOf<Map<String, Map<ToolType, CentralUserRuleSyncState>>>(emptyMap())
+    }
+    var userSyncWarning by remember { mutableStateOf<String?>(null) }
     var discoveredRules by remember { mutableStateOf<List<DiscoveredRuleGroup>>(emptyList()) }
     var selectedId by remember { mutableStateOf<String?>(null) }
     var revisions by remember { mutableStateOf<List<ArtifactRevision>>(emptyList()) }
@@ -211,19 +227,31 @@ fun ManagedRuleLibraryContent(
     var centralComparison by remember { mutableStateOf<RuleCentralComparison?>(null) }
     // 用户级物理来源删除必须经过明确路径确认；确认对象来自最近一次只读用户环境快照。
     var pendingUserRuleRemoval by remember { mutableStateOf<UserConfigurationArtifact?>(null) }
-    // 项目级删除计划绑定被右击的物理来源；执行器会按订阅 ID 重新规划并只删除可信受管内容。
+    // 项目级删除计划绑定被右击的物理来源；执行器会按订阅 ID 重新规划并只删除可信协议目标。
     var pendingProjectRuleRemoval by remember { mutableStateOf<Pair<RuleProjectReference, RuleSyncPlan>?>(null) }
+    // AGENTS 编辑快照与草稿只在当前删除会话内存中存活；最终确认前不修改项目文件。
+    var projectAgentsEditSnapshot by remember { mutableStateOf<RuleProjectAgentsEditSnapshot?>(null) }
+    var projectAgentsEditDraft by remember { mutableStateOf<RuleProjectAgentsEditDraft?>(null) }
     var pendingAction by remember { mutableStateOf<RuleManagementAction?>(null) }
     var pendingImpact by remember { mutableStateOf<ArtifactRemovalImpact?>(null) }
     val scope = rememberCoroutineScope()
+    val projectAgentsEditorService = remember(syncPlanningService) {
+        RuleProjectAgentsEditorService(syncPlanningService)
+    }
 
     /** 重新读取 Rule 列表并尽量保持选择；Revision 单独读取，避免列表模型携带完整历史。 */
     suspend fun reload(preferredId: String? = selectedId) {
-        val (loaded, discovered) = withContext(Dispatchers.IO) {
-            service.listManagedRules() to service.listDiscoveredRuleGroups()
+        val (loaded, discovered, userSync) = withContext(Dispatchers.IO) {
+            Triple(
+                service.listManagedRules(),
+                service.listDiscoveredRuleGroups(),
+                centralUserSyncService.inspectRuleUserSyncStates(),
+            )
         }
         rules = loaded
         discoveredRules = discovered
+        userSyncStatesByArtifact = userSync.statesByArtifact
+        userSyncWarning = userSync.warnings.joinToString("；").ifBlank { null }
         val selected = loaded.firstOrNull { it.artifact.id == preferredId } ?: loaded.firstOrNull()
         selectedId = selected?.artifact?.id
         revisions = selected?.let { item ->
@@ -436,7 +464,7 @@ fun ManagedRuleLibraryContent(
         }
     }
 
-    /** 为右击项目来源生成 Rule 专用删除计划；不支持的独立文件或旧协议只返回阻断预览。 */
+    /** 为右击项目来源生成 Rule 专用删除计划；独立文件、Guidance Bundle 与旧协议使用各自安全门。 */
     fun requestProjectRuleRemoval(reference: RuleProjectReference, artifactId: String) {
         scope.launch {
             isBusy = true
@@ -450,6 +478,7 @@ fun ManagedRuleLibraryContent(
                     )
                 }
             }.onSuccess { plan ->
+                projectAgentsEditDraft = null
                 pendingProjectRuleRemoval = reference to plan
             }.onFailure { error ->
                 errorMessage = error.message ?: "无法准备项目级 Rule 移除。"
@@ -598,6 +627,7 @@ fun ManagedRuleLibraryContent(
 
         statusMessage?.let { Text(it, color = RuleSuccess, fontSize = 12.sp) }
         errorMessage?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+        userSyncWarning?.let { Text(it, color = RuleWarning, fontSize = 12.sp) }
 
         ResizableRightDetailLayout(
             collapsed = detailPaneCollapsed,
@@ -631,6 +661,7 @@ fun ManagedRuleLibraryContent(
                         userSourcesByArtifactId = filteredRules.associate { item ->
                             item.artifact.id to userRuleSourcesForItem(item, userEnvironmentSnapshot)
                         },
+                        userSyncStatesByArtifact = userSyncStatesByArtifact,
                         isBusy = isBusy,
                         onSelected = { item ->
                             selectedId = item.artifact.id
@@ -744,12 +775,17 @@ fun ManagedRuleLibraryContent(
         )
     }
 
-    pendingProjectRuleRemoval?.let { (reference, plan) ->
+    pendingProjectRuleRemoval?.takeIf { projectAgentsEditSnapshot == null }?.let { (reference, plan) ->
         val operation = plan.operations.singleOrNull()
         val canRemove = operation?.executionSupported == true &&
             operation.state !in setOf(SyncState.LOCAL_MODIFIED, SyncState.CONFLICT, SyncState.UNMANAGED)
         AlertDialog(
-            onDismissRequest = { if (!isBusy) pendingProjectRuleRemoval = null },
+            onDismissRequest = {
+                if (!isBusy) {
+                    pendingProjectRuleRemoval = null
+                    projectAgentsEditDraft = null
+                }
+            },
             title = { Text("移除 Rule（项目级）") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -758,7 +794,7 @@ fun ManagedRuleLibraryContent(
                             "（${reference.occurrence.tool.displayName}）",
                     )
                     Text(
-                        "将删除该 Rule 的可信受管内容并取消对应订阅；中央制品、其它项目和用户级 Rule 不受影响。",
+                        "将按目标协议删除该 Rule 的可信项目内容并取消对应订阅；中央制品、其它项目和用户级 Rule 不受影响。",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -777,7 +813,7 @@ fun ManagedRuleLibraryContent(
                     }
                     if (!canRemove) {
                         Text(
-                            "当前现场无法证明可安全删除，项目文件不会修改。",
+                            ruleRemovalBlockingMessage(operation),
                             color = MaterialTheme.colorScheme.error,
                             fontSize = 11.sp,
                         )
@@ -793,17 +829,21 @@ fun ManagedRuleLibraryContent(
                             errorMessage = null
                             runCatching {
                                 withContext(Dispatchers.IO) {
-                                    syncExecutionService.executeRemoval(plan)
+                                    syncExecutionService.executeRemoval(
+                                        plan,
+                                        RuleDeploymentRemovalApproval(projectAgentsEditDraft),
+                                    )
                                     runCatching {
                                         projectWorkspaceService.refreshProject(reference.occurrence.projectId)
                                     }.exceptionOrNull()
                                 }
                             }.onSuccess { refreshError ->
                                 pendingProjectRuleRemoval = null
+                                projectAgentsEditDraft = null
                                 if (refreshError == null) {
                                     onProjectScanCacheChanged()
                                     reload(selectedId)
-                                    statusMessage = "已移除项目级 Rule 受管内容并取消订阅。"
+                                    statusMessage = "已移除项目级 Rule 内容并取消订阅。"
                                 } else {
                                     errorMessage = "Rule 已从项目移除，但项目扫描缓存刷新失败，请在项目页刷新。"
                                 }
@@ -816,7 +856,73 @@ fun ManagedRuleLibraryContent(
                 ) { Text("确认移除") }
             },
             dismissButton = {
-                TextButton(enabled = !isBusy, onClick = { pendingProjectRuleRemoval = null }) { Text("取消") }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (canEditAgentsForRuleRemoval(operation)) {
+                        TextButton(
+                            enabled = !isBusy,
+                            onClick = {
+                                scope.launch {
+                                    isBusy = true
+                                    errorMessage = null
+                                    runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            projectAgentsEditorService.open(
+                                                reference.occurrence.projectId,
+                                                requireNotNull(operation).artifactId,
+                                            )
+                                        }
+                                    }.onSuccess { snapshot -> projectAgentsEditSnapshot = snapshot }
+                                        .onFailure { error ->
+                                            errorMessage = error.message ?: "无法打开项目 AGENTS.md。"
+                                        }
+                                    isBusy = false
+                                }
+                            },
+                        ) { Text("编辑 AGENTS.md") }
+                    }
+                    TextButton(
+                        enabled = !isBusy,
+                        onClick = {
+                            pendingProjectRuleRemoval = null
+                            projectAgentsEditDraft = null
+                        },
+                    ) { Text("取消") }
+                }
+            },
+        )
+    }
+
+    projectAgentsEditSnapshot?.let { snapshot ->
+        RuleProjectAgentsEditorDialog(
+            snapshot = snapshot,
+            isBusy = isBusy,
+            onDismiss = { projectAgentsEditSnapshot = null },
+            onSave = { editedContent ->
+                scope.launch {
+                    isBusy = true
+                    errorMessage = null
+                    val reference = pendingProjectRuleRemoval?.first
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            val draft = projectAgentsEditorService.stage(snapshot, editedContent)
+                            val refreshedPlan = syncPlanningService.buildRemovalPlan(
+                                snapshot.projectId,
+                                snapshot.artifactId,
+                                ToolType.CODEX,
+                                draft,
+                            )
+                            draft to refreshedPlan
+                        }
+                    }.onSuccess { (draft, refreshedPlan) ->
+                        projectAgentsEditSnapshot = null
+                        projectAgentsEditDraft = draft
+                        if (reference != null) pendingProjectRuleRemoval = reference to refreshedPlan
+                        statusMessage = "AGENTS.md 修改已暂存并重新检查；确认移除前项目文件未修改。"
+                    }.onFailure { error ->
+                        errorMessage = error.message ?: "暂存项目 AGENTS.md 修改失败。"
+                    }
+                    isBusy = false
+                }
             },
         )
     }
@@ -964,6 +1070,7 @@ private fun RuleTable(
     selectedId: String?,
     projectCountsByArtifactId: Map<String, Int>,
     userSourcesByArtifactId: Map<String, List<UserConfigurationArtifact>>,
+    userSyncStatesByArtifact: Map<String, Map<ToolType, CentralUserRuleSyncState>>,
     isBusy: Boolean,
     onSelected: (ManagedRuleLibraryItem) -> Unit,
     onEditRequested: (ManagedRuleLibraryItem) -> Unit,
@@ -980,9 +1087,10 @@ private fun RuleTable(
         shape = RoundedCornerShape(8.dp),
     ) {
         val columnState = rememberResizableTableColumnState(
-            // SHA 和 Rule 名称需要较大初始宽度；详情展开时总宽可能超过左栏并触发横向滚动。
-            initialWidths = listOf(202.dp, 126.dp, 142.dp, 104.dp, 92.dp),
-            minimumWidths = listOf(138.dp, 96.dp, 116.dp, 88.dp, 76.dp),
+            // 三个 Global 列与 MCP 主表保持同一语义和宽度下限；详情展开时允许横向滚动，避免
+            // 压缩后把“待更新”和“内容不同”等关键用户级状态截成不可辨识的短文本。
+            initialWidths = listOf(178.dp, 112.dp, 132.dp, 112.dp, 112.dp, 112.dp, 92.dp, 82.dp),
+            minimumWidths = listOf(128.dp, 92.dp, 108.dp, 98.dp, 98.dp, 98.dp, 76.dp, 68.dp),
         )
         ResizableHorizontalTable(
             state = columnState,
@@ -996,7 +1104,7 @@ private fun RuleTable(
                         .padding(horizontal = RuleTableHorizontalPadding),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    listOf("Rule 名称", "类型", "SHA-256", "项目", "状态")
+                    RuleLibraryTableHeaders
                         .forEachIndexed { index, title ->
                             ResizableTableHeaderCell(
                                 text = title,
@@ -1084,14 +1192,23 @@ private fun RuleTable(
                                 RuleCell(item.metadata.title, widths[0], if (selected) FontWeight.SemiBold else FontWeight.Normal)
                                 RuleCell(item.metadata.kind.displayName, widths[1])
                                 RuleCell(item.activeContentHash?.let(::summarizeSha256) ?: "—", widths[2], fontFamily = FontFamily.Monospace)
+                                val userStates = userSyncStatesByArtifact[item.artifact.id].orEmpty()
+                                listOf(ToolType.CODEX, ToolType.CURSOR, ToolType.CLAUDE).forEachIndexed { index, tool ->
+                                    val state = userStates[tool] ?: CentralUserRuleSyncState.UNAVAILABLE
+                                    RuleCell(
+                                        state.displayName,
+                                        widths[index + 3],
+                                        color = ruleUserSyncStateColor(state),
+                                    )
+                                }
                                 RuleCell(
                                     "${projectCountsByArtifactId[item.artifact.id] ?: 0} 个项目",
-                                    widths[3],
+                                    widths[6],
                                     color = MaterialTheme.colorScheme.primary,
                                 )
                                 RuleCell(
                                     if (item.artifact.activeVersionId == null) "已停用" else "生效中",
-                                    widths[4],
+                                    widths[7],
                                     color = if (item.artifact.activeVersionId == null) RuleWarning else RuleSuccess,
                                 )
                             }
@@ -1103,6 +1220,37 @@ private fun RuleTable(
             },
         )
     }
+}
+
+/**
+ * Rule 中央主表的稳定列定义。
+ *
+ * 三个 `Global` 列与 MCP 列表一致，表示当前用户协议目标的实际内容/激活状态；它们不表示项目部署、
+ * 订阅或宿主进程已经重载。SHA 继续只表达中央 ACTIVE Revision 身份。
+ */
+internal val RuleLibraryTableHeaders = listOf(
+    "Rule 名称",
+    "类型",
+    "SHA-256",
+    "Codex Global",
+    "Cursor Global",
+    "Claude Global",
+    "项目",
+    "状态",
+)
+
+/** 用户级 Rule 状态颜色仅辅助扫读，表格始终同时显示完整文字语义。 */
+@Composable
+private fun ruleUserSyncStateColor(state: CentralUserRuleSyncState): Color = when (state) {
+    CentralUserRuleSyncState.SYNCED -> RuleSuccess
+    CentralUserRuleSyncState.PENDING_CREATE,
+    CentralUserRuleSyncState.PENDING_UPDATE,
+    -> RuleWarning
+    CentralUserRuleSyncState.DIFFERENT,
+    CentralUserRuleSyncState.UNSUPPORTED,
+    CentralUserRuleSyncState.UNAVAILABLE,
+    -> MaterialTheme.colorScheme.error
+    CentralUserRuleSyncState.INACTIVE -> MaterialTheme.colorScheme.onSurfaceVariant
 }
 
 /** 表格单元格按用户调整后的固定宽度截断，防止长标题或 Hash 挤压相邻状态列。 */
