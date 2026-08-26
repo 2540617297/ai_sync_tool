@@ -585,7 +585,7 @@ class SyncExecutionServiceTest {
             val registered = workspaceService.registerWorkspace(workspace, refreshAfterRegistration = true).projects
             targetProjectId = registered.single { it.name == "target-service" }.id
             val occurrence = centralService.listSkillComparisons().single().occurrences.single()
-            val imported = centralService.importLocalSkill(occurrence)
+            val imported = centralService.importLocalSkillWithConfirmation(occurrence)
             artifactId = imported.artifact.id
             activeVersionId = imported.revision.id
             activeHash = imported.revision.contentHash
@@ -637,7 +637,7 @@ class SyncExecutionServiceTest {
             val occurrence = centralService.listSkillComparisons()
                 .flatMap { it.occurrences }
                 .single { it.path.toAbsolutePath().normalize() == sourceSkillFile.parent.toAbsolutePath().normalize() }
-            val imported = centralService.importLocalSkill(occurrence)
+            val imported = centralService.importLocalSkillWithConfirmation(occurrence)
             activeVersionId = imported.revision.id
             activeHash = imported.revision.contentHash
         }

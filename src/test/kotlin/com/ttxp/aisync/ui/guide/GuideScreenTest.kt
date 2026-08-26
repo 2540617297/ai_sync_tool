@@ -62,23 +62,23 @@ class GuideScreenTest {
     }
 
     /**
-     * 场景：用户在 V1.0.4 安装包中打开“指南 → 更新日志”。
-     * 预期：摘要覆盖用户级 Rule 三端协议、项目 Rule 安全移除、状态目录、计划统计与忽略更新；
-     * 数据库说明必须明确追加 V4/B4 且冻结既有 B3。
+     * 场景：用户在 V1.0.5 安装包中打开“指南 → 更新日志”。
+     * 预期：摘要覆盖同名 Skill 导入 Diff 确认、Hash 绑定、仓库重试、批量移除和右键菜单修复；
+     * 数据库说明必须明确本版未新增结构且继续使用 B4。
      */
     @Test
-    fun `v1 0 4 release notes describe the current package changes`() {
+    fun `v1 0 5 release notes describe the current package changes`() {
         val notes = guideReleaseNotes.joinToString("\n")
 
-        assertTrue(notes.contains("用户级协议"))
-        assertTrue(notes.contains("Customize User Rules"))
-        assertTrue(notes.contains("AGENTS.md"))
-        assertTrue(notes.contains("真实执行资格"))
-        assertTrue(notes.contains("应用数据目录"))
-        assertTrue(notes.contains("忽略当前远端版本"))
-        assertTrue(notes.contains("V4"))
+        assertTrue(notes.contains("文件级和逐行 Diff"))
+        assertTrue(notes.contains("完整 Hash"))
+        assertTrue(notes.contains("重新下载"))
+        assertTrue(notes.contains("批量处理"))
+        assertTrue(notes.contains("逐项保留独立 Hash 复核"))
+        assertTrue(notes.contains("右键菜单"))
+        assertTrue(notes.contains("数据库结构未变化"))
         assertTrue(notes.contains("B4"))
-        assertTrue(notes.contains("B3"))
-        assertTrue(!notes.contains("SKILL.md name"))
+        assertTrue(notes.contains("V1→V4"))
+        assertTrue(!notes.contains("用户级协议"))
     }
 }

@@ -15,6 +15,7 @@ import com.ttxp.aisync.domain.SecretRef
 import com.ttxp.aisync.domain.SecretSource
 import com.ttxp.aisync.domain.RevisionStatus
 import com.ttxp.aisync.domain.SkillComparisonState
+import com.ttxp.aisync.domain.SkillCentralImportConfirmationRequired
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.domain.UserConfigurationArtifact
 import com.ttxp.aisync.infrastructure.CentralRegistryStorage
@@ -82,7 +83,8 @@ class CentralArtifactServiceTest {
      * 场景：用户从系统目录选择器选中一个不属于项目缓存或标准用户目录的普通 Skill 根。
      *
      * 预期：应用服务使用 `SKILL.md.name` 而非下载目录名创建中央平铺工作目录和 r1，重复导入不
-     * 增版；来源内容变化后再次导入创建 r2，同时原目录和文件保持原位且不被中央流程反向修改。
+     * 增版；来源内容变化后必须先返回零写入 Diff 确认，确认绑定的来源 Hash 漂移后失效，使用最新
+     * 确认才创建 r2，同时原目录和文件保持原位且不被中央流程反向修改。
      */
     @Test
     fun `imports a selected skill directory directly into central artifacts`() {
@@ -110,9 +112,20 @@ class CentralArtifactServiceTest {
             assertEquals(ArtifactImportChange.NO_CHANGE, duplicate.change)
             assertEquals(1, service.listRevisions(first.artifact.id).size)
 
-            val secondContent = skillContent("portable-code-review", "second selected version")
+            var secondContent = skillContent("portable-code-review", "second selected version")
             Files.writeString(sourceFile, secondContent)
-            val second = service.importSkillDirectory(source)
+            val confirmation = assertFailsWith<SkillCentralImportConfirmationRequired> {
+                service.importSkillDirectory(source)
+            }
+            assertEquals(1, service.listRevisions(first.artifact.id).size, "查看 Diff 前不得创建中央 Revision")
+            assertTrue(confirmation.conflict.files.any { it.relativePath == "SKILL.md" })
+            secondContent = skillContent("portable-code-review", "changed after confirmation")
+            Files.writeString(sourceFile, secondContent)
+            val refreshedConfirmation = assertFailsWith<SkillCentralImportConfirmationRequired> {
+                service.importSkillDirectory(source, confirmation.conflict.approval())
+            }
+            assertEquals(1, service.listRevisions(first.artifact.id).size, "来源漂移后旧确认不得产生写入")
+            val second = service.importSkillDirectory(source, refreshedConfirmation.conflict.approval())
             assertEquals(ArtifactImportChange.CREATED_REVISION, second.change)
             assertEquals(2L, second.revision.catalogRevision)
             assertEquals(secondContent, Files.readString(assertNotNull(second.artifact.workingPath).resolve("SKILL.md")))
@@ -316,14 +329,21 @@ class CentralArtifactServiceTest {
             assertEquals(ArtifactImportChange.NO_CHANGE, duplicateImport.change)
             assertEquals(1, centralService.listRevisions(firstImport.artifact.id).size)
 
-            val secondImport = centralService.importLocalSkill(secondOccurrence)
+            val secondConfirmation = assertFailsWith<SkillCentralImportConfirmationRequired> {
+                centralService.importLocalSkill(secondOccurrence)
+            }
+            assertEquals(1, centralService.listRevisions(firstImport.artifact.id).size, "未确认时中央历史必须保持不变")
+            val secondImport = centralService.importLocalSkill(secondOccurrence, secondConfirmation.conflict.approval())
             assertEquals(ArtifactImportChange.CREATED_REVISION, secondImport.change)
             assertEquals(2, secondImport.revision.catalogRevision)
             val afterSecond = centralService.listRevisions(firstImport.artifact.id)
             assertEquals(RevisionStatus.ACTIVE, afterSecond.single { it.catalogRevision == 2L }.status)
             assertEquals(RevisionStatus.SUPERSEDED, afterSecond.single { it.catalogRevision == 1L }.status)
 
-            val reactivated = centralService.importLocalSkill(firstOccurrence)
+            val reactivationConfirmation = assertFailsWith<SkillCentralImportConfirmationRequired> {
+                centralService.importLocalSkill(firstOccurrence)
+            }
+            val reactivated = centralService.importLocalSkill(firstOccurrence, reactivationConfirmation.conflict.approval())
             assertEquals(ArtifactImportChange.REACTIVATED_REVISION, reactivated.change)
             assertEquals(1, reactivated.revision.catalogRevision)
             val finalRevisions = centralService.listRevisions(firstImport.artifact.id)
@@ -384,7 +404,10 @@ class CentralArtifactServiceTest {
             val agentsOccurrence = group.occurrences.single { occurrence -> occurrence.path == agentsSkill.parent }
             val codexOccurrence = group.occurrences.single { occurrence -> occurrence.path == codexSkill.parent }
             val firstImport = centralService.importLocalSkill(agentsOccurrence)
-            val secondImport = centralService.importLocalSkill(codexOccurrence)
+            val confirmation = assertFailsWith<SkillCentralImportConfirmationRequired> {
+                centralService.importLocalSkill(codexOccurrence)
+            }
+            val secondImport = centralService.importLocalSkill(codexOccurrence, confirmation.conflict.approval())
 
             assertEquals(firstImport.artifact.id, secondImport.artifact.id)
             assertEquals(1, centralService.listLocalArtifacts().count { artifact ->

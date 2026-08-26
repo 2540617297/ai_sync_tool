@@ -42,6 +42,29 @@ data class SkillScopedRemovalPlan(
 )
 
 /**
+ * 待用户确认的一组 Skill 物理副本移除计划。
+ *
+ * 批量计划只是把多个已经逐项复核过的 [SkillScopedRemovalPlan] 绑定到同一个确认弹窗；执行时仍逐项
+ * 调用 [execute]，从而为每个目录保留独立审计、备份、Hash 复核和失败边界。
+ */
+data class SkillScopedRemovalBatchPlan(
+    val plans: List<SkillScopedRemovalPlan>,
+) {
+    init {
+        require(plans.isNotEmpty()) { "批量移除至少需要一个 Skill 来源。" }
+        require(plans.map { it.targetPath.toAbsolutePath().normalize() }.distinct().size == plans.size) {
+            "批量移除中存在重复 Skill 目录。"
+        }
+    }
+
+    /** 批量中是否包含项目级副本，用于删除成功后精确刷新项目扫描缓存。 */
+    val projectIds: Set<String> = plans.mapNotNull(SkillScopedRemovalPlan::projectId).toSet()
+
+    /** 批量中是否包含用户级副本，用于删除成功后刷新当前用户环境快照。 */
+    val containsUserScope: Boolean = plans.any { it.scope == SkillRemovalScope.USER }
+}
+
+/**
  * 在中部“全部副本”列表中安全移除项目级或用户级 Skill 目录。
  *
  * 项目计划必须同时命中登记项目、当前扫描缓存与实时目录 Hash；用户计划必须重新扫描标准用户 Skill
@@ -83,6 +106,19 @@ class SkillScopedRemovalService(
             )
         }
         is SkillVariantSource.Central -> error("中央 Skill 必须从右侧中央制品库移除。")
+    }
+
+    /**
+     * 为右键批量移除生成短生命周期计划。
+     *
+     * @param sources UI 根据“被右击行 + 当前勾选项”整理出的项目级或用户级来源，顺序即确认弹窗顺序。
+     * @return 每个来源都已通过 [planRemoval] 复核的批量计划。
+     * @throws IllegalArgumentException 来源为空或包含重复路径时抛出。
+     * @throws IllegalStateException 任一来源已漂移、消失或属于中央来源时抛出；此时不会创建审计或写盘。
+     */
+    fun planRemovals(sources: List<SkillVariantSource>): SkillScopedRemovalBatchPlan {
+        require(sources.isNotEmpty()) { "请选择至少一个要移除的 Skill 副本。" }
+        return SkillScopedRemovalBatchPlan(sources.map(::planRemoval))
     }
 
     /** 项目级计划重新读取登记根与扫描缓存，禁止用页面旧对象删除任意项目内目录。 */

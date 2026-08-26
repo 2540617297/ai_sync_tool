@@ -11,7 +11,7 @@ group = "com.ttxp"
 
 // 1.0.0 是 AI Sync Tool 首个正式发布版本；预发布阶段版本不属于对外升级链。
 // Gradle 工程版本、运行时版本资源与桌面安装包共用此值，避免三处重复维护。
-val releaseVersion = "1.0.4"
+val releaseVersion = "1.0.5"
 version = releaseVersion
 
 /*

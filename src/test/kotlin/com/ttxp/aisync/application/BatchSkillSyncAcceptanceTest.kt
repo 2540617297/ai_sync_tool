@@ -153,7 +153,7 @@ class BatchSkillSyncAcceptanceTest {
             require(targetRoots.size == TARGET_PROJECT_COUNT) { "验收夹具未登记完整的 $TARGET_PROJECT_COUNT 个目标项目" }
 
             val sourceOccurrence = centralService.listSkillComparisons().single().occurrences.single()
-            val imported = centralService.importLocalSkill(sourceOccurrence)
+            val imported = centralService.importLocalSkillWithConfirmation(sourceOccurrence)
             activeHash = imported.revision.contentHash
             planning = SyncPlanningService(projects, central, subscriptions)
             registered.filter { it.name.startsWith("target-") }
@@ -181,7 +181,7 @@ class BatchSkillSyncAcceptanceTest {
             val occurrence = centralService.listSkillComparisons()
                 .flatMap { it.occurrences }
                 .single { it.path.toAbsolutePath().normalize() == normalizedSourceRoot }
-            activeHash = centralService.importLocalSkill(occurrence).revision.contentHash
+            activeHash = centralService.importLocalSkillWithConfirmation(occurrence).revision.contentHash
         }
 
         /** 断言十个目标目录都等于 [expectedHash]；不存在或内容不完整时 Hash 计算会直接使测试失败。 */

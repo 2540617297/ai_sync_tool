@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -47,6 +48,7 @@ import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -86,6 +88,7 @@ import com.ttxp.aisync.application.McpSyncPlanningService
 import com.ttxp.aisync.application.ProjectWorkspaceService
 import com.ttxp.aisync.application.RuleSyncExecutionService
 import com.ttxp.aisync.application.RuleSyncPlanningService
+import com.ttxp.aisync.application.SkillScopedRemovalBatchPlan
 import com.ttxp.aisync.application.SkillScopedRemovalPlan
 import com.ttxp.aisync.application.SkillScopedRemovalService
 import com.ttxp.aisync.application.SkillRepositoryService
@@ -106,6 +109,9 @@ import com.ttxp.aisync.domain.McpEnvFileValueChoice
 import com.ttxp.aisync.domain.RevisionStatus
 import com.ttxp.aisync.domain.SkillComparisonGroup
 import com.ttxp.aisync.domain.SkillComparisonState
+import com.ttxp.aisync.domain.SkillCentralImportApproval
+import com.ttxp.aisync.domain.SkillCentralImportConflict
+import com.ttxp.aisync.domain.SkillCentralImportConfirmationRequired
 import com.ttxp.aisync.domain.SkillOccurrence
 import com.ttxp.aisync.domain.SkillVariantComparison
 import com.ttxp.aisync.domain.SkillVariantFileChangeType
@@ -176,6 +182,28 @@ private const val MinimumOuterSkillPanelFraction = 0.18f
 private const val MinimumOccurrencePanelFraction = 0.28f
 /** 中央 Skill 编辑器与应用服务共享单文件 512 KiB 上限，任一正文超限时即时禁用统一保存。 */
 private const val CentralSkillEditorMaxBytes = 512 * 1024
+
+/**
+ * 用户确认中央 Skill Diff 后需要原样重试的导入来源。
+ *
+ * 这里只保存强类型来源引用，不保存任何长期授权；真正执行仍由应用服务重新验证来源和中央 Hash。
+ */
+private sealed interface PendingSkillImportRequest {
+    /** 最新项目扫描缓存中的一个物理 Skill。 */
+    data class Project(val occurrence: SkillOccurrence) : PendingSkillImportRequest
+
+    /** 当前用户标准目录中的一个物理 Skill。 */
+    data class User(val source: UserConfigurationArtifact, val userHome: Path) : PendingSkillImportRequest
+
+    /** 用户通过选择器或拖放指定的普通目录或 ZIP。 */
+    data class LocalSelection(val source: Path, val directory: Boolean) : PendingSkillImportRequest
+}
+
+/** Diff 证据与待重试来源共同组成短生命周期确认状态，关闭页面或弹窗即丢弃。 */
+private data class PendingSkillImportConfirmation(
+    val conflict: SkillCentralImportConflict,
+    val request: PendingSkillImportRequest,
+)
 
 /**
  * 制品库顶部使用的拆分刷新按钮。
@@ -679,13 +707,16 @@ fun ArtifactLibraryScreen(
     // 与 pendingAction 配套，保存服务层实时查询到的关联影响（Revision 数、订阅数），
     // 用于在确认弹窗中展示“这次操作会影响多少数据”，避免用户凭旧数据做决定。
     var pendingImpact by remember { mutableStateOf<ArtifactRemovalImpact?>(null) }
-    // 用户在“全部副本”面板勾选的最多两个项目级/用户级副本标识。子页签切换不清空
-    // 选择，使用户可以先选用户级再选项目级；列表顺序仍决定 Diff 左右位置。
+    // 用户在“全部副本”面板勾选的项目级/用户级副本标识。子页签切换不清空选择，使用户可以跨
+    // 用户级和项目级批量处理；列表前两项顺序仍决定 Diff 左右位置。
     var selectedOccurrenceKeys by remember { mutableStateOf<List<String>>(emptyList()) }
     // 非 null 时表示 Skill 物理副本差异弹窗已打开，来源保留真实项目/用户作用域。
     var pendingVariantComparison by remember { mutableStateOf<SkillVariantComparison?>(null) }
-    // 中部副本行右键“移除 Skill”先生成实时路径/Hash 计划，再展示确认；计划不包含文件正文。
-    var pendingSkillRemoval by remember { mutableStateOf<SkillScopedRemovalPlan?>(null) }
+    // 同名中央 Skill 内容不同时，导入服务在零写入阶段返回 Diff 证据；只有本状态中的来源可携带
+    // 对应一次性授权重试。关闭弹窗会同时丢弃证据与授权机会。
+    var pendingSkillImportConfirmation by remember { mutableStateOf<PendingSkillImportConfirmation?>(null) }
+    // 中部副本行右键“移除 Skill”会按右击行与当前勾选项生成批量路径/Hash 计划；计划不包含文件正文。
+    var pendingSkillRemoval by remember { mutableStateOf<SkillScopedRemovalBatchPlan?>(null) }
     // 非空时打开中央 Skill 多文件编辑器；草稿携带整个工作目录 Hash 供统一保存时并发校验。
     var pendingSkillEditDraft by remember { mutableStateOf<CentralSkillEditDraft?>(null) }
     var skillEditorSaving by remember { mutableStateOf(false) }
@@ -929,12 +960,15 @@ fun ArtifactLibraryScreen(
      * 导入用户明确选择的项目副本，并统一处理忙碌状态、刷新和结果消息。
      * 对比弹窗与项目副本列表复用该入口，确保两处导入具有相同的实时 Hash 校验语义。
      */
-    fun importOccurrence(occurrence: SkillOccurrence) {
+    fun importOccurrence(
+        occurrence: SkillOccurrence,
+        approval: SkillCentralImportApproval? = null,
+    ) {
         coroutineScope.launch {
             isBusy = true
             errorMessage = null
             runCatching {
-                withContext(Dispatchers.IO) { service.importLocalSkill(occurrence) }
+                withContext(Dispatchers.IO) { service.importLocalSkill(occurrence, approval) }
             }.onSuccess { result ->
                 reload(result.artifact.id)
                 statusMessage = when (result.change) {
@@ -946,7 +980,14 @@ fun ArtifactLibraryScreen(
                         "${result.artifact.name} 与当前生效 Revision 内容一致，无需新增版本。"
                 }
             }.onFailure { error ->
-                errorMessage = error.message ?: "导入中央 Skill 失败。"
+                if (error is SkillCentralImportConfirmationRequired) {
+                    pendingSkillImportConfirmation = PendingSkillImportConfirmation(
+                        conflict = error.conflict,
+                        request = PendingSkillImportRequest.Project(occurrence),
+                    )
+                } else {
+                    errorMessage = error.message ?: "导入中央 Skill 失败。"
+                }
             }
             isBusy = false
         }
@@ -958,7 +999,10 @@ fun ArtifactLibraryScreen(
      * UI 只传递来源引用和生成该快照的用户主目录；应用服务会重新验证目录边界、链接、`SKILL.md`
      * 结构以及实时 Hash。成功后重载中央 Revision，但不会修改用户级目录或创建项目订阅。
      */
-    fun importUserSkill(source: UserConfigurationArtifact) {
+    fun importUserSkill(
+        source: UserConfigurationArtifact,
+        approval: SkillCentralImportApproval? = null,
+    ) {
         val userHome = userEnvironmentSnapshot?.userHome
         if (userHome == null) {
             errorMessage = "用户环境快照尚未加载，请先重新扫描。"
@@ -968,7 +1012,7 @@ fun ArtifactLibraryScreen(
             isBusy = true
             errorMessage = null
             runCatching {
-                withContext(Dispatchers.IO) { service.importUserSkill(source, userHome) }
+                withContext(Dispatchers.IO) { service.importUserSkill(source, userHome, approval) }
             }.onSuccess { result ->
                 reload(result.artifact.id)
                 statusMessage = when (result.change) {
@@ -980,7 +1024,14 @@ fun ArtifactLibraryScreen(
                         "${result.artifact.name} 与中央生效 Revision 一致，无需新增版本。"
                 }
             }.onFailure { error ->
-                errorMessage = error.message ?: "导入用户级 Skill 失败。"
+                if (error is SkillCentralImportConfirmationRequired) {
+                    pendingSkillImportConfirmation = PendingSkillImportConfirmation(
+                        conflict = error.conflict,
+                        request = PendingSkillImportRequest.User(source, userHome),
+                    )
+                } else {
+                    errorMessage = error.message ?: "导入用户级 Skill 失败。"
+                }
             }
             isBusy = false
         }
@@ -1328,13 +1379,13 @@ fun ArtifactLibraryScreen(
      * 应用服务会重新建立项目扫描缓存或用户标准目录身份并复核实时 Hash；这里只负责打开确认框，
      * 不直接访问文件系统，也不把右键前的普通选中项误当成操作对象。
      */
-    fun requestSkillRemoval(source: SkillVariantSource) {
+    fun requestSkillRemoval(sources: List<SkillVariantSource>) {
         coroutineScope.launch {
             isBusy = true
             errorMessage = null
             statusMessage = null
             runCatching {
-                withContext(Dispatchers.IO) { skillScopedRemovalService.planRemoval(source) }
+                withContext(Dispatchers.IO) { skillScopedRemovalService.planRemovals(sources) }
             }.onSuccess { plan ->
                 pendingSkillRemoval = plan
             }.onFailure { error ->
@@ -1494,7 +1545,10 @@ fun ArtifactLibraryScreen(
      * 复制或写中央目录。失败只更新页面消息；
      * 成功后重新读取中央列表并选中新建、复用或重新激活的制品。忙碌期间调用会被忽略，避免并发导入。
      */
-    fun importCentralSkillSource(selectedPath: Path) {
+    fun importCentralSkillSource(
+        selectedPath: Path,
+        approval: SkillCentralImportApproval? = null,
+    ) {
         if (isBusy) return
         val selected = selectedPath.toAbsolutePath().normalize()
         val resolvedSource = resolveSkillImportSelection(selected)
@@ -1516,7 +1570,11 @@ fun ArtifactLibraryScreen(
             statusMessage = null
             runCatching {
                 withContext(Dispatchers.IO) {
-                    if (isDirectory) service.importSkillDirectory(source) else service.importSkillZip(source)
+                    if (isDirectory) {
+                        service.importSkillDirectory(source, approval)
+                    } else {
+                        service.importSkillZip(source, approval)
+                    }
                 }
             }.onSuccess { result ->
                 reload(result.artifact.id)
@@ -1530,7 +1588,14 @@ fun ArtifactLibraryScreen(
                         "${result.artifact.name} 与中央当前版本一致，无需新增 Revision。"
                 }
             }.onFailure { error ->
-                errorMessage = error.message ?: "导入中央 Skill 失败。"
+                if (error is SkillCentralImportConfirmationRequired) {
+                    pendingSkillImportConfirmation = PendingSkillImportConfirmation(
+                        conflict = error.conflict,
+                        request = PendingSkillImportRequest.LocalSelection(source, isDirectory),
+                    )
+                } else {
+                    errorMessage = error.message ?: "导入中央 Skill 失败。"
+                }
             }
             isBusy = false
         }
@@ -2167,9 +2232,9 @@ fun ArtifactLibraryScreen(
         )
     }
 
-    pendingSkillRemoval?.let { plan ->
+    pendingSkillRemoval?.let { batchPlan ->
         SkillScopedRemovalConfirmationDialog(
-            plan = plan,
+            batchPlan = batchPlan,
             isBusy = isBusy,
             onDismiss = { pendingSkillRemoval = null },
             onConfirm = {
@@ -2179,38 +2244,69 @@ fun ArtifactLibraryScreen(
                     statusMessage = null
                     runCatching {
                         withContext(Dispatchers.IO) {
-                            val result = skillScopedRemovalService.execute(plan)
-                            val refreshError = when (plan.scope) {
-                                com.ttxp.aisync.domain.SkillRemovalScope.PROJECT -> runCatching {
-                                    projectWorkspaceService.refreshProject(requireNotNull(plan.projectId))
+                            val completedPlans = mutableListOf<SkillScopedRemovalPlan>()
+                            val failure = batchPlan.plans.firstNotNullOfOrNull { plan ->
+                                runCatching {
+                                    skillScopedRemovalService.execute(plan)
+                                    completedPlans += plan
                                 }.exceptionOrNull()
-                                com.ttxp.aisync.domain.SkillRemovalScope.USER -> null
                             }
-                            result to refreshError
+                            val projectRefreshFailures = completedPlans
+                                .mapNotNull(SkillScopedRemovalPlan::projectId)
+                                .distinct()
+                                .mapNotNull { projectId ->
+                                    runCatching { projectWorkspaceService.refreshProject(projectId) }
+                                        .exceptionOrNull()
+                                }
+                            SkillRemovalUiExecutionResult(
+                                completedPlans = completedPlans,
+                                failure = failure,
+                                projectRefreshFailed = projectRefreshFailures.isNotEmpty(),
+                            )
                         }
-                    }.onSuccess { (_, refreshError) ->
+                    }.onSuccess { execution ->
                         pendingSkillRemoval = null
                         // 列表刷新会重建强类型来源身份；直接清空旧勾选，避免路径大小写或分隔符差异
                         // 让已经移除的副本继续作为 Diff 候选滞留在 Compose 状态中。
                         selectedOccurrenceKeys = emptyList()
-                        if (plan.scope == com.ttxp.aisync.domain.SkillRemovalScope.PROJECT) {
-                            if (refreshError == null) onProjectScanCacheChanged()
-                        } else {
+                        if (execution.completedPlans.any { plan -> plan.projectId != null } && !execution.projectRefreshFailed) {
+                            onProjectScanCacheChanged()
+                        }
+                        if (execution.completedPlans.any { plan -> plan.scope == com.ttxp.aisync.domain.SkillRemovalScope.USER }) {
                             runCatching { reloadUserEnvironment() }
                                 .onFailure { error ->
                                     errorMessage = "Skill 已移除并记录操作日志，但用户级列表刷新失败：${error.message ?: "未知错误"}"
                                 }
                         }
-                        if (refreshError == null && errorMessage == null) {
+                        if (execution.failure == null && !execution.projectRefreshFailed && errorMessage == null) {
                             reload(selectedArtifactId)
-                            statusMessage = "已移除${plan.scope.displayName} Skill ${plan.skillName}，并记录操作日志。"
-                        } else if (refreshError != null) {
+                            statusMessage = "已移除 ${execution.completedPlans.size} 个 Skill 副本，并记录操作日志。"
+                        } else if (execution.failure != null) {
+                            reload(selectedArtifactId)
+                            errorMessage = "已移除 ${execution.completedPlans.size} 个 Skill 副本；后续副本移除失败：${execution.failure.message ?: "未知错误"}"
+                        } else if (execution.projectRefreshFailed) {
                             errorMessage = "Skill 已移除并记录操作日志，但项目扫描缓存刷新失败，请刷新项目。"
                         }
                     }.onFailure { error ->
-                        errorMessage = error.message ?: "移除${plan.scope.displayName} Skill 失败。"
+                        errorMessage = error.message ?: "移除 Skill 失败。"
                     }
                     isBusy = false
+                }
+            },
+        )
+    }
+
+    pendingSkillImportConfirmation?.let { pending ->
+        CentralSkillImportConfirmationDialog(
+            conflict = pending.conflict,
+            onDismiss = { pendingSkillImportConfirmation = null },
+            onConfirm = {
+                val approval = pending.conflict.approval()
+                pendingSkillImportConfirmation = null
+                when (val request = pending.request) {
+                    is PendingSkillImportRequest.Project -> importOccurrence(request.occurrence, approval)
+                    is PendingSkillImportRequest.User -> importUserSkill(request.source, approval)
+                    is PendingSkillImportRequest.LocalSelection -> importCentralSkillSource(request.source, approval)
                 }
             },
         )
@@ -3176,7 +3272,7 @@ private fun OccurrencePanel(
     onCompareSelected: (List<SkillVariantSource>) -> Unit,
     onCompareWithCentral: (SkillVariantSource) -> Unit,
     onSyncProjectFromCentral: (SkillVariantSource.Project) -> Unit,
-    onRemoveRequested: (SkillVariantSource) -> Unit,
+    onRemoveRequested: (List<SkillVariantSource>) -> Unit,
     onOpenFolder: (SkillOccurrence) -> Unit,
     onImport: (SkillOccurrence) -> Unit,
     onOpenUserFolder: (UserConfigurationArtifact) -> Unit,
@@ -3204,9 +3300,9 @@ private fun OccurrencePanel(
                 }
             }
             val comparisonHint = if (group.state == SkillComparisonState.VARIANTS) {
-                "当前存在多个内容 Hash。请通过复选框主动勾选恰好两个副本，勾选顺序决定左右位置。"
+                "当前存在多个内容 Hash。请通过复选框主动勾选恰好两个副本，勾选顺序决定左右位置；右键已勾选行移除时会按勾选项批量处理。"
             } else {
-                "所有具有安全 Hash 的副本内容一致；仍可通过复选框主动勾选恰好两项核对文件结构。"
+                "所有具有安全 Hash 的副本内容一致；仍可通过复选框主动勾选恰好两项核对文件结构，或在右键删除时批量处理勾选项。"
             }
             Column(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
@@ -3340,12 +3436,21 @@ private fun OccurrencePanel(
                                     )
                                 }
                                 if (source !is SkillVariantSource.Central) {
+                                    val removalSources = skillRemovalSourcesForContextMenu(
+                                        rightClickedSource = source,
+                                        selectedOccurrenceKeys = selectedOccurrenceKeys,
+                                        sourcesByKey = sourcesByKey,
+                                    )
                                     add(
                                         AppContextMenuItem(
                                             id = "remove-skill",
-                                            label = "移除 Skill",
+                                            label = if (removalSources.size > 1) {
+                                                "移除选中的 ${removalSources.size} 个 Skill"
+                                            } else {
+                                                "移除 Skill"
+                                            },
                                             tone = AppContextMenuTone.DANGER,
-                                            onClick = { onRemoveRequested(source) },
+                                            onClick = { onRemoveRequested(removalSources) },
                                         ),
                                     )
                                 }
@@ -3412,7 +3517,6 @@ private fun OccurrencePanel(
                                 source.checksum?.let { checksum ->
                                     HashText(
                                         hash = checksum,
-                                        visibleCharacters = 16,
                                         fontSize = SkillPanelSecondaryFontSize,
                                     )
                                 } ?: Text(
@@ -3496,6 +3600,18 @@ private fun SkillOccurrencePanelTitle(text: String) {
 }
 
 /**
+ * 批量移除在 UI 层的执行摘要。
+ *
+ * 文件删除、备份和审计仍由应用服务逐项完成；该结构只帮助 Compose 在成功、部分成功和刷新失败之间
+ * 给出准确反馈，并避免把批量中已经完成的目录因为后续失败而继续显示为旧状态。
+ */
+private data class SkillRemovalUiExecutionResult(
+    val completedPlans: List<SkillScopedRemovalPlan>,
+    val failure: Throwable?,
+    val projectRefreshFailed: Boolean,
+)
+
+/**
  * 项目级/用户级 Skill 目录移除的最终确认框。
  *
  * 文案明确指出该动作会修改真实物理目录，并保留可审计备份；确认按钮在后台执行期间禁用，避免同一
@@ -3503,18 +3619,26 @@ private fun SkillOccurrencePanelTitle(text: String) {
  */
 @Composable
 private fun SkillScopedRemovalConfirmationDialog(
-    plan: SkillScopedRemovalPlan,
+    batchPlan: SkillScopedRemovalBatchPlan,
     isBusy: Boolean,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = { if (!isBusy) onDismiss() },
-        title = { Text("确认移除 Skill？") },
+        title = { Text(if (batchPlan.plans.size > 1) "确认批量移除 Skill？" else "确认移除 Skill？") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("将从${plan.scope.displayName}目录移除 ${plan.skillName}。")
-                Text(plan.targetPath.toString(), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Column(
+                modifier = Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("将移除 ${batchPlan.plans.size} 个项目级/用户级 Skill 物理副本。")
+                batchPlan.plans.forEach { plan ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("${plan.scope.displayName} · ${plan.skillName}", fontWeight = FontWeight.SemiBold)
+                        Text(plan.targetPath.toString(), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
                 Text("执行前会重新校验目录 Hash，并创建可从操作日志定位的完整备份；中央制品和其它同名副本不会被删除。")
             }
         },
@@ -3586,10 +3710,34 @@ private fun skillVariantSources(group: SkillLibrarySourceGroup): List<SkillVaria
  * 即使用户目录和项目目录文本恰好相同，两者也不会在 Compose LazyColumn 或复选状态
  * 中互相覆盖。
  */
-private fun skillVariantSourceIdentity(source: SkillVariantSource): String = when (source) {
+internal fun skillVariantSourceIdentity(source: SkillVariantSource): String = when (source) {
     is SkillVariantSource.Project -> "project:${occurrenceIdentity(source.occurrence)}"
     is SkillVariantSource.User -> "user:${source.path.toAbsolutePath().normalize()}"
     is SkillVariantSource.Central -> "central:${source.artifact.id}:${source.artifact.activeVersionId}"
+}
+
+/**
+ * 计算“全部副本”右键移除的实际作用范围。
+ *
+ * 只有当被右击行本身也在当前勾选集合里时，才把勾选的项目级/用户级来源作为批量删除对象；否则
+ * 退回只删除被右击行。这样既能复用用户刚刚明确勾选的批量意图，也不会因为页面残留的 Diff 勾选
+ * 把一次普通右键误扩大到其它目录。中央来源不进入物理目录移除协议。
+ */
+internal fun skillRemovalSourcesForContextMenu(
+    rightClickedSource: SkillVariantSource,
+    selectedOccurrenceKeys: List<String>,
+    sourcesByKey: Map<String, SkillVariantSource>,
+): List<SkillVariantSource> {
+    require(rightClickedSource !is SkillVariantSource.Central) { "中央 Skill 不支持通过副本行批量移除。" }
+    val rightClickedKey = skillVariantSourceIdentity(rightClickedSource)
+    val selectedSources = selectedOccurrenceKeys
+        .mapNotNull(sourcesByKey::get)
+        .filterNot { source -> source is SkillVariantSource.Central }
+    return if (rightClickedKey in selectedOccurrenceKeys && selectedSources.isNotEmpty()) {
+        selectedSources
+    } else {
+        listOf(rightClickedSource)
+    }
 }
 
 /** 统一副本行和 Diff 标题使用的主标签。 */
@@ -3612,6 +3760,127 @@ private fun skillVariantSourceScopeLabel(source: SkillVariantSource): String = w
     is SkillVariantSource.Project -> "项目级"
     is SkillVariantSource.User -> "用户级"
     is SkillVariantSource.Central -> "中央"
+}
+
+/**
+ * 在改变同名中央 Skill ACTIVE 内容前展示文件级和逐行 Diff，并取得一次显式确认。
+ *
+ * 弹窗只消费应用服务已经完成实时 Hash 复核的只读快照，不再次读取来源或中央文件。用户点击确认后，
+ * 父级仅携带绑定两侧完整 Hash 的一次性授权重试；应用服务仍会重新校验，因此弹窗停留期间的外部修改
+ * 不会被本次确认静默覆盖。取消没有任何文件、Revision 或 SQLite 副作用。
+ */
+@Composable
+internal fun CentralSkillImportConfirmationDialog(
+    conflict: SkillCentralImportConflict,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    var selectedFilePath by remember(conflict) { mutableStateOf(conflict.files.firstOrNull()?.relativePath) }
+    var fileListWidth by remember(conflict) { mutableStateOf(230.dp) }
+    val selectedFile = conflict.files.firstOrNull { file -> file.relativePath == selectedFilePath }
+    val dialogState = rememberDialogState(width = 1300.dp, height = 820.dp)
+
+    DialogWindow(
+        onCloseRequest = onDismiss,
+        state = dialogState,
+        title = "确认更新中央 Skill",
+    ) {
+        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().background(ConflictBackground).padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        "中央制品库已存在 ${conflict.artifact.name}",
+                        fontWeight = FontWeight.Bold,
+                        color = ConflictText,
+                    )
+                    Text(
+                        "确认后会把待导入版本设为新的 ACTIVE Revision；项目和用户副本不会在此步骤被修改。",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        HashText(conflict.incomingHash, prefix = "待导入", fontSize = 10.sp)
+                        conflict.centralHash?.let { hash -> HashText(hash, prefix = "中央现有", fontSize = 10.sp) }
+                    }
+                }
+                HorizontalDivider(color = CardBorder)
+                if (conflict.files.isEmpty()) {
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Text("未发现文件级差异；请核对两侧完整 Hash 后再决定是否更新。", color = ConflictText)
+                    }
+                } else {
+                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        Surface(
+                            modifier = Modifier.width(fileListWidth).fillMaxHeight(),
+                            color = Color(0xFFFAFAFA),
+                        ) {
+                            LazyColumn(Modifier.fillMaxSize()) {
+                                items(conflict.files, key = SkillVariantFileDiff::relativePath) { file ->
+                                    val selected = file.relativePath == selectedFilePath
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(if (selected) SelectedBackground else Color.Transparent)
+                                            .clickable { selectedFilePath = file.relativePath }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            file.relativePath,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            file.changeType.displayName,
+                                            fontSize = 11.sp,
+                                            color = variantChangeColor(file.changeType),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        DiffFileListResizeHandle { horizontalDelta ->
+                            fileListWidth = resizeDiffFileListWidth(fileListWidth, horizontalDelta)
+                        }
+                        selectedFile?.let { file ->
+                            SkillSideBySideFileDiffPanel(
+                                file = file,
+                                left = SkillDiffSideDescriptor(
+                                    title = "待导入 · ${conflict.incomingName}",
+                                    metadata = "来源版本",
+                                    path = conflict.incomingLocation,
+                                ),
+                                right = SkillDiffSideDescriptor(
+                                    title = "中央现有 · ${conflict.artifact.name}",
+                                    metadata = "ACTIVE r${conflict.artifact.activeCatalogRevision ?: "-"}",
+                                    path = conflict.artifact.workingPath?.toString().orEmpty(),
+                                ),
+                                applyDirection = SkillDiffApplyDirection.LEFT_TO_RIGHT,
+                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = CardBorder)
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("取消") }
+                    Box(Modifier.width(10.dp))
+                    Button(onClick = onConfirm) {
+                        Text("确认导入并更新中央版本")
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -3923,7 +4192,6 @@ private fun CentralLibraryPanel(
                                         artifact.activeContentHash?.let { hash ->
                                             HashText(
                                                 hash = hash,
-                                                visibleCharacters = 12,
                                                 fontSize = SkillPanelSecondaryFontSize,
                                             )
                                         }
@@ -3971,7 +4239,6 @@ private fun CentralLibraryPanel(
                         )
                         HashText(
                             hash = revision.contentHash,
-                            visibleCharacters = 10,
                             fontSize = SkillPanelSecondaryFontSize,
                         )
                     }

@@ -87,7 +87,7 @@ class SkillRepositoryServiceTest {
                 "单行状态查询不能清掉同仓库其它 Skill 的缓存状态",
             )
 
-            val firstInstall = service.downloadToCentralLibrary(repository.id, reviewV1)
+            val firstInstall = service.downloadToCentralLibraryWithConfirmation(repository.id, reviewV1)
             assertEquals(ArtifactImportChange.CREATED_REVISION, firstInstall.change)
             assertEquals("review", firstInstall.artifact.name)
             val firstWorkingPath = requireNotNull(firstInstall.artifact.workingPath)
@@ -104,7 +104,7 @@ class SkillRepositoryServiceTest {
             val reviewV2 = secondSnapshot.skills.single { it.installName == "review-bundle" }
             assertEquals(RepositorySkillCentralState.UPDATE_AVAILABLE, service.centralState(reviewV2))
 
-            val secondInstall = service.downloadToCentralLibrary(repository.id, reviewV2)
+            val secondInstall = service.downloadToCentralLibraryWithConfirmation(repository.id, reviewV2)
             assertEquals(ArtifactImportChange.CREATED_REVISION, secondInstall.change)
             assertEquals(2L, secondInstall.revision.catalogRevision)
             assertEquals("v2", Files.readString(secondInstall.artifact.workingPath!!.resolve("scripts/check.txt")))

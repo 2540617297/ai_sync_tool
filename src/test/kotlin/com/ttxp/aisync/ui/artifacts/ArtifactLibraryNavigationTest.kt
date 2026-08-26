@@ -13,6 +13,8 @@ import com.ttxp.aisync.domain.McpDifference
 import com.ttxp.aisync.domain.McpDifferenceType
 import com.ttxp.aisync.domain.SkillVariantLineChangeType
 import com.ttxp.aisync.domain.SkillComparisonGroup
+import com.ttxp.aisync.domain.SkillOccurrence
+import com.ttxp.aisync.domain.SkillVariantSource
 import com.ttxp.aisync.domain.ToolType
 import com.ttxp.aisync.domain.UserConfigurationArtifact
 import com.ttxp.aisync.domain.UserConfigurationArtifactGroup
@@ -215,6 +217,50 @@ class ArtifactLibraryNavigationTest {
         assertEquals(com.ttxp.aisync.domain.SkillComparisonState.VARIANTS, review.state)
         assertEquals(0, personal.projectOccurrences.size)
         assertEquals(1, personal.userSources.size)
+    }
+
+    /**
+     * 场景：用户在“全部副本”中勾选多个用户级/项目级副本，并直接右键其中一个已勾选行选择移除。
+     * 预期：移除动作使用全部已勾选的非中央来源，顺序与勾选顺序一致，供确认弹窗批量展示。
+     */
+    @Test
+    fun `uses checked skill copies for batch removal when right clicking a checked row`() {
+        val user = SkillVariantSource.User(userSkill("review", ToolType.CODEX, "C:/Users/test/.codex/skills/review"))
+        val project = SkillVariantSource.Project(projectOccurrence("review", ToolType.CURSOR))
+        val sourcesByKey = listOf(user, project).associateBy(::skillVariantSourceIdentity)
+        val selectedKeys = listOf(
+            skillVariantSourceIdentity(user),
+            skillVariantSourceIdentity(project),
+        )
+
+        assertEquals(
+            listOf(user, project),
+            skillRemovalSourcesForContextMenu(
+                rightClickedSource = project,
+                selectedOccurrenceKeys = selectedKeys,
+                sourcesByKey = sourcesByKey,
+            ),
+        )
+    }
+
+    /**
+     * 场景：用户保留了之前用于 Diff 的勾选，但这次右键点击的是另一条未勾选副本。
+     * 预期：移除动作只绑定被右击行，避免旧勾选把删除范围意外扩大。
+     */
+    @Test
+    fun `removes only right clicked skill copy when the row is not checked`() {
+        val selected = SkillVariantSource.User(userSkill("review", ToolType.CODEX, "C:/Users/test/.codex/skills/review"))
+        val rightClicked = SkillVariantSource.Project(projectOccurrence("review", ToolType.CURSOR))
+        val sourcesByKey = listOf(selected, rightClicked).associateBy(::skillVariantSourceIdentity)
+
+        assertEquals(
+            listOf(rightClicked),
+            skillRemovalSourcesForContextMenu(
+                rightClickedSource = rightClicked,
+                selectedOccurrenceKeys = listOf(skillVariantSourceIdentity(selected)),
+                sourcesByKey = sourcesByKey,
+            ),
+        )
     }
 
     /**
@@ -649,7 +695,7 @@ class ArtifactLibraryNavigationTest {
      * 路径和 Hash 只参与纯内存筛选，不触发文件读取；来源数量用于验证“项目级”不会依赖中央状态。
      */
     private fun projectSkillGroup(name: String): SkillLibrarySourceGroup {
-        val occurrence = com.ttxp.aisync.domain.SkillOccurrence(
+        val occurrence = SkillOccurrence(
             projectId = "project-$name",
             projectName = "project-$name",
             name = name,
@@ -664,6 +710,35 @@ class ArtifactLibraryNavigationTest {
             userSources = emptyList(),
         )
     }
+
+    /**
+     * 创建项目级 Skill 物理副本模型。
+     *
+     * 路径与 Hash 仅作为 UI 纯函数身份输入，不要求真实存在。
+     */
+    private fun projectOccurrence(name: String, tool: ToolType): SkillOccurrence = SkillOccurrence(
+        projectId = "project-$name-${tool.name.lowercase()}",
+        projectName = "project-$name",
+        name = name,
+        tool = tool,
+        path = Path.of("C:/workspace/project-$name/.codex/skills/$name-${tool.name.lowercase()}"),
+        checksum = "hash-$name-${tool.name.lowercase()}",
+    )
+
+    /**
+     * 创建用户级 Skill 物理副本模型。
+     *
+     * @param path 绝对路径文本；测试只验证选择范围，不读取文件系统。
+     */
+    private fun userSkill(name: String, tool: ToolType, path: String): UserConfigurationArtifact =
+        UserConfigurationArtifact(
+            name = name,
+            type = ArtifactType.SKILL,
+            tools = setOf(tool),
+            path = Path.of(path),
+            contentFingerprint = "hash-$name-${tool.name.lowercase()}",
+            recognitionReason = "批量移除选择测试来源",
+        )
 
     /**
      * 创建用户级 Skill 逻辑组，供项目/用户来源合并测试使用。

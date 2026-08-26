@@ -107,4 +107,48 @@ class SkillScopedRemovalServiceTest {
             temp.toFile().deleteRecursively()
         }
     }
+
+    /**
+     * 场景：用户在“全部副本”中一次选择两个用户级 Skill 副本并请求批量移除。
+     * 预期：服务层为每个来源分别生成带实时 Hash 的移除计划，批量计划保留两个目标路径且标记需要
+     * 刷新用户级快照；此阶段仍不创建审计、不修改目录。
+     */
+    @Test
+    fun `plans multiple user skill removals without touching directories`() {
+        val temp = Files.createTempDirectory("skill-user-batch-removal-plan-test")
+        try {
+            val userHome = Files.createDirectories(temp.resolve("user"))
+            val first = Files.createDirectories(userHome.resolve(".codex/skills/review"))
+            Files.writeString(first.resolve("SKILL.md"), "# Review")
+            val second = Files.createDirectories(userHome.resolve(".cursor/skills/docs"))
+            Files.writeString(second.resolve("SKILL.md"), "# Docs")
+
+            val database = SqliteDatabase(temp.resolve("data/sync.db"))
+            val discovery = UserEnvironmentDiscoveryService(userHome = userHome)
+            val audits = SqliteSkillRemovalAuditRepository(database)
+            val service = SkillScopedRemovalService(
+                projectRepository = SqliteProjectRepository(database),
+                artifactRepository = SqliteCentralArtifactRepository(database),
+                userEnvironmentService = discovery,
+                writer = SkillSafeRemovalWriter(backupRoot = temp.resolve("backups")),
+                auditRepository = audits,
+            )
+            val sources = discovery.scan().artifacts
+                .filter { artifact -> artifact.type == ArtifactType.SKILL }
+                .sortedBy { artifact -> artifact.name }
+                .map(SkillVariantSource::User)
+
+            val batch = service.planRemovals(sources)
+
+            assertEquals(2, batch.plans.size)
+            assertTrue(batch.containsUserScope)
+            assertTrue(batch.projectIds.isEmpty())
+            assertEquals(listOf("docs", "review"), batch.plans.map { plan -> plan.skillName })
+            assertTrue(Files.isDirectory(first))
+            assertTrue(Files.isDirectory(second))
+            assertTrue(audits.listRecent().isEmpty())
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
+    }
 }

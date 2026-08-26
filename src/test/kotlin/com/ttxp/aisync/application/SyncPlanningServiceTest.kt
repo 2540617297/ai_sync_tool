@@ -54,7 +54,9 @@ class SyncPlanningServiceTest {
                 repository = centralRepository,
                 storage = CentralRegistryStorage(temp.resolve("registry")),
             )
-            val importedV1 = centralService.importLocalSkill(centralService.listSkillComparisons().single().occurrences.single())
+            val importedV1 = centralService.importLocalSkillWithConfirmation(
+                centralService.listSkillComparisons().single().occurrences.single(),
+            )
             val skillPlanning = SyncPlanningService(projectRepository, centralRepository, subscriptions)
             val mcpPlanning = McpSyncPlanningService(projectRepository, centralRepository, subscriptions)
             val rulePlanning = RuleSyncPlanningService(projectRepository, centralRepository, subscriptions)
@@ -97,7 +99,7 @@ class SyncPlanningServiceTest {
             val sourceRoot = sourceSkillFile.parent.toAbsolutePath().normalize()
             val v2Occurrence = centralService.listSkillComparisons().flatMap { it.occurrences }
                 .single { it.path.toAbsolutePath().normalize() == sourceRoot }
-            val importedV2 = centralService.importLocalSkill(v2Occurrence)
+            val importedV2 = centralService.importLocalSkillWithConfirmation(v2Occurrence)
             val outdated = dashboard.inspectArtifact(com.ttxp.aisync.domain.ArtifactType.SKILL, importedV2.artifact.id).items.single()
             assertEquals(SyncState.OUTDATED, outdated.state)
             assertEquals(2, outdated.centralCatalogRevision)
@@ -135,7 +137,7 @@ class SyncPlanningServiceTest {
                 storage = CentralRegistryStorage(temp.resolve("registry")),
             )
             val firstOccurrence = centralService.listSkillComparisons().single().occurrences.single()
-            val firstImport = centralService.importLocalSkill(firstOccurrence)
+            val firstImport = centralService.importLocalSkillWithConfirmation(firstOccurrence)
 
             val planningService = SyncPlanningService(
                 projectRepository = projectRepository,
@@ -204,7 +206,7 @@ class SyncPlanningServiceTest {
                 .flatMap { it.occurrences }
                 .firstOrNull { it.path.toAbsolutePath().normalize() == normalizedSourceSkillRoot }
                 ?: error("刷新后未找到来源 Skill；当前归集结果：$refreshedGroups")
-            val secondImport = centralService.importLocalSkill(secondOccurrence)
+            val secondImport = centralService.importLocalSkillWithConfirmation(secondOccurrence)
             assertEquals(2, secondImport.revision.catalogRevision)
             val outdatedOperation = planningService.buildPlan(targetProject.id).operations.single()
             assertEquals(SyncOperationType.UPDATE, outdatedOperation.operationType)
@@ -279,7 +281,7 @@ class SyncPlanningServiceTest {
                 repository = centralRepository,
                 storage = CentralRegistryStorage(temp.resolve("registry")),
             )
-            val imported = centralService.importLocalSkill(
+            val imported = centralService.importLocalSkillWithConfirmation(
                 centralService.listSkillComparisons().single().occurrences.single(),
             )
             val planningService = SyncPlanningService(
@@ -327,7 +329,7 @@ class SyncPlanningServiceTest {
                 repository = centralRepository,
                 storage = CentralRegistryStorage(temp.resolve("registry")),
             )
-            val imported = centralService.importLocalSkill(
+            val imported = centralService.importLocalSkillWithConfirmation(
                 centralService.listSkillComparisons().single().occurrences.single(),
             )
             val planningService = SyncPlanningService(

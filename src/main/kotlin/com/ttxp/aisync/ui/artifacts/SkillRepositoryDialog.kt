@@ -49,6 +49,9 @@ import com.ttxp.aisync.domain.DiscoverableRepositorySkill
 import com.ttxp.aisync.domain.RepositorySkillCentralState
 import com.ttxp.aisync.domain.SkillRepository
 import com.ttxp.aisync.domain.SkillRepositorySnapshot
+import com.ttxp.aisync.domain.SkillCentralImportApproval
+import com.ttxp.aisync.domain.SkillCentralImportConflict
+import com.ttxp.aisync.domain.SkillCentralImportConfirmationRequired
 import com.ttxp.aisync.ui.components.CompactDensity
 import com.ttxp.aisync.ui.components.CompactWorkPageScale
 import com.ttxp.aisync.ui.theme.AppTextSize
@@ -57,6 +60,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URI
 import java.util.Locale
+
+/** 仓库更新确认弹窗关闭前保留的稳定仓库、Skill 与 Diff 身份。 */
+private data class PendingRepositorySkillImport(
+    val repositoryId: String,
+    val skill: DiscoverableRepositorySkill,
+    val conflict: SkillCentralImportConflict,
+)
 
 /**
  * 管理公开 GitHub Skill 仓库并把选中 Skill 下载到中央制品库。
@@ -90,6 +100,7 @@ internal fun SkillRepositoryDialog(
     var isBusy by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var pendingImport by remember { mutableStateOf<PendingRepositorySkillImport?>(null) }
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
 
@@ -136,6 +147,47 @@ internal fun SkillRepositoryDialog(
                 statusMessage = "已发现 ${loadedSnapshot.skills.size} 个 Skill。"
             }.onFailure { error ->
                 errorMessage = error.message ?: "刷新 Skill 仓库失败。"
+            }
+            isBusy = false
+        }
+    }
+
+    /**
+     * 下载并尝试导入一个仓库 Skill；同名中央内容不同时转入 Diff 确认，不显示为普通失败。
+     * 确认重试仍重新下载并复核仓库发现 Hash，避免用户查看 Diff 后远端内容被替换。
+     */
+    fun downloadSkill(
+        repositoryId: String,
+        skill: DiscoverableRepositorySkill,
+        approval: SkillCentralImportApproval? = null,
+    ) {
+        scope.launch {
+            isBusy = true
+            errorMessage = null
+            statusMessage = null
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    service.downloadToCentralLibrary(repositoryId, skill, approval)
+                }
+            }.onSuccess { result ->
+                val refreshedState = withContext(Dispatchers.IO) { service.centralState(skill) }
+                centralStates = centralStates + (skill.directory to refreshedState)
+                centralStateCache = centralStateCache +
+                    (repositoryId to (centralStateCache[repositoryId].orEmpty() + (skill.directory to refreshedState)))
+                val action = when (result.change) {
+                    ArtifactImportChange.CREATED_REVISION -> "已下载并激活"
+                    ArtifactImportChange.REACTIVATED_REVISION -> "已下载并重新激活"
+                    ArtifactImportChange.NO_CHANGE -> "中央版本已是最新"
+                }
+                val message = "$action ${result.artifact.name} r${result.revision.catalogRevision}。"
+                statusMessage = message
+                onInstalled(result, message)
+            }.onFailure { error ->
+                if (error is SkillCentralImportConfirmationRequired) {
+                    pendingImport = PendingRepositorySkillImport(repositoryId, skill, error.conflict)
+                } else {
+                    errorMessage = error.message ?: "下载 Skill 到中央制品库失败。"
+                }
             }
             isBusy = false
         }
@@ -412,34 +464,7 @@ internal fun SkillRepositoryDialog(
                                                  * selectedRepositoryId，否则快速切换可能把旧行请求发给新仓库。
                                                  */
                                                 val repositoryId = displayedSnapshot.repository.id
-                                                scope.launch {
-                                                    isBusy = true
-                                                    errorMessage = null
-                                                    statusMessage = null
-                                                    runCatching {
-                                                        withContext(Dispatchers.IO) {
-                                                            service.downloadToCentralLibrary(repositoryId, skill)
-                                                        }
-                                                    }.onSuccess { result ->
-                                                        val refreshedStates = withContext(Dispatchers.IO) {
-                                                            service.centralStates(displayedSnapshot.skills)
-                                                        }
-                                                        centralStates = refreshedStates
-                                                        centralStateCache = centralStateCache +
-                                                            (repositoryId to refreshedStates)
-                                                        val action = when (result.change) {
-                                                            ArtifactImportChange.CREATED_REVISION -> "已下载并激活"
-                                                            ArtifactImportChange.REACTIVATED_REVISION -> "已下载并重新激活"
-                                                            ArtifactImportChange.NO_CHANGE -> "中央版本已是最新"
-                                                        }
-                                                        val message = "$action ${result.artifact.name} r${result.revision.catalogRevision}。"
-                                                        statusMessage = message
-                                                        onInstalled(result, message)
-                                                    }.onFailure { error ->
-                                                        errorMessage = error.message ?: "下载 Skill 到中央制品库失败。"
-                                                    }
-                                                    isBusy = false
-                                                }
+                                                downloadSkill(repositoryId, skill)
                                             },
                                         )
                                         HorizontalDivider()
@@ -458,6 +483,16 @@ internal fun SkillRepositoryDialog(
                 }
             }
         }
+    }
+    pendingImport?.let { pending ->
+        CentralSkillImportConfirmationDialog(
+            conflict = pending.conflict,
+            onDismiss = { pendingImport = null },
+            onConfirm = {
+                pendingImport = null
+                downloadSkill(pending.repositoryId, pending.skill, pending.conflict.approval())
+            },
+        )
     }
 }
 

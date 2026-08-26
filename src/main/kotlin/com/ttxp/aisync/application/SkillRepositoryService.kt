@@ -6,6 +6,7 @@ import com.ttxp.aisync.domain.DiscoverableRepositorySkill
 import com.ttxp.aisync.domain.RepositorySkillCentralState
 import com.ttxp.aisync.domain.SkillRepository
 import com.ttxp.aisync.domain.SkillRepositorySnapshot
+import com.ttxp.aisync.domain.SkillCentralImportApproval
 import com.ttxp.aisync.infrastructure.AppPaths
 import com.ttxp.aisync.infrastructure.ApplicationProxySelector
 import com.ttxp.aisync.infrastructure.ApplicationSettingsStore
@@ -142,10 +143,16 @@ class SkillRepositoryService(
      *
      * 重新下载是执行前复核：只有 repositoryId、相对目录和发现阶段 Hash 都一致才允许导入。成功后
      * 临时 ZIP/目录被清理，中央工作目录和 rN 保留；不会自动创建订阅或同步项目。
+     *
+     * @param repositoryId 用户选中仓库的稳定 ID，执行时会重新查询配置。
+     * @param expectedSkill 最近一次成功刷新中用户选中的精确 Skill 与完整内容 Hash。
+     * @param approval 更新同名中央 Skill 时的一次性 Diff 确认；确认重试仍会重新下载并复核远端内容。
+     * @return 中央 Revision 创建、重新激活或内容不变结果。
      */
     fun downloadToCentralLibrary(
         repositoryId: String,
         expectedSkill: DiscoverableRepositorySkill,
+        approval: SkillCentralImportApproval? = null,
     ): ArtifactImportResult {
         val repository = requireRepository(repositoryId)
         val result = client.download(repository).use { downloaded ->
@@ -160,6 +167,9 @@ class SkillRepositoryService(
                 sourceDirectory = sourcePath,
                 installName = expectedSkill.installName,
                 expectedContentHash = expectedSkill.contentHash,
+                approval = approval,
+                displaySourceLocation = "GitHub ${repository.coordinate} / " +
+                    expectedSkill.directory.ifBlank { "仓库根目录" },
             )
         }
         // 中央导入成功后立即更新应用级缓存，让弹窗关闭再打开时恢复正确的“已在中央”状态。

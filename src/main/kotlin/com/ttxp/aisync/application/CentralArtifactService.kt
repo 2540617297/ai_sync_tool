@@ -16,6 +16,9 @@ import com.ttxp.aisync.domain.DiscoveredRuleLibraryState
 import com.ttxp.aisync.domain.DiscoveredMcpGroup
 import com.ttxp.aisync.domain.DiscoveredMcpLibraryState
 import com.ttxp.aisync.domain.SkillComparisonGroup
+import com.ttxp.aisync.domain.SkillCentralImportApproval
+import com.ttxp.aisync.domain.SkillCentralImportConflict
+import com.ttxp.aisync.domain.SkillCentralImportConfirmationRequired
 import com.ttxp.aisync.domain.SkillDirectoryRefreshIssue
 import com.ttxp.aisync.domain.SkillDirectoryRefreshResult
 import com.ttxp.aisync.domain.SkillOccurrence
@@ -1410,6 +1413,7 @@ class CentralArtifactService(
      * 并按完整目录 Hash 创建、复用或重新激活 rN。
      *
      * @param sourceDirectory 用户明确选择的 Skill 根目录；不可为空，允许位于任意可读位置。
+     * @param approval 同名中央内容不同时，由本服务此前生成 Diff 后取得的一次性确认；首次导入可空。
      * @return 本次中央导入结果；相同内容返回 [com.ttxp.aisync.domain.ArtifactImportChange.NO_CHANGE]。
      * @throws IllegalArgumentException 来源不是安全的普通 Skill 目录或目录名不合法时抛出。
      * @throws IllegalStateException 来源在导入期间变化、同名中央工作目录存在未刷新漂移时抛出。
@@ -1417,7 +1421,10 @@ class CentralArtifactService(
      * 成功只写中央工作目录、不可变历史和 SQLite，不修改用户选择的来源目录；方法非线程安全，
      * 同一个 Skill 的导入应由 UI 忙碌状态串行化。
      */
-    fun importSkillDirectory(sourceDirectory: Path): ArtifactImportResult {
+    fun importSkillDirectory(
+        sourceDirectory: Path,
+        approval: SkillCentralImportApproval? = null,
+    ): ArtifactImportResult {
         val sourcePath = sourceDirectory.toAbsolutePath().normalize()
         storage.validateSkillWorkingDirectory(sourcePath)
 
@@ -1435,6 +1442,7 @@ class CentralArtifactService(
             sourceProjectId = null,
             activationReason = "IMPORT_FROM_DIRECTORY_PICKER",
             sourceChangedMessage = "所选 Skill 目录在导入过程中发生变化，请重新选择后再导入。",
+            approval = approval,
         )
     }
 
@@ -1445,13 +1453,17 @@ class CentralArtifactService(
      * 本方法再复用普通目录入口相同的 Skill 结构、完整 Hash、Revision 去重和严格原子替换约束。
      *
      * @param zipFile 用户明确选择的本地 `.zip` 普通文件；不可为空，不修改其内容。
+     * @param approval 同名中央内容不同时的一次性确认；绑定中央和 ZIP 解包内容的完整 Hash，可空。
      * @return 新建 Revision、重新激活历史 Revision或内容无变化的中央导入结果。
      * @throws IllegalArgumentException ZIP 或 Skill 结构无效、体积超限或名称不合法时抛出。
      * @throws IllegalStateException 同名中央工作目录存在未刷新漂移时抛出。
      * @throws java.io.IOException 解包、Hash、历史快照或原子替换失败时抛出。
      * 临时内容始终在返回或失败前清理；成功只写中央仓库和 SQLite。方法非线程安全，同名导入应串行化。
      */
-    fun importSkillZip(zipFile: Path): ArtifactImportResult = skillZipExtractor.extract(zipFile).use { extracted ->
+    fun importSkillZip(
+        zipFile: Path,
+        approval: SkillCentralImportApproval? = null,
+    ): ArtifactImportResult = skillZipExtractor.extract(zipFile).use { extracted ->
         storage.validateSkillWorkingDirectory(extracted.skillRoot)
         val currentHash = fileHasher.hash(extracted.skillRoot)
         importValidatedSkillDirectory(
@@ -1461,6 +1473,8 @@ class CentralArtifactService(
             sourceProjectId = null,
             activationReason = "IMPORT_FROM_ZIP_PICKER",
             sourceChangedMessage = "Skill ZIP 的临时解包内容在导入过程中发生变化，请重新选择后再导入。",
+            approval = approval,
+            displaySourceLocation = zipFile.toAbsolutePath().normalize().toString(),
         )
     }
 
@@ -1474,6 +1488,8 @@ class CentralArtifactService(
      * @param sourceDirectory 仓库下载会话中的真实 Skill 临时目录；必须包含普通 `SKILL.md`。
      * @param installName 中央平铺工作目录使用的单段名称；通常是仓库内 Skill 目录末段。
      * @param expectedContentHash 用户刷新仓库列表时看到的完整目录 Hash；安装前必须仍完全一致。
+     * @param approval 更新同名中央 Skill 时的一次性确认；首次下载或内容一致时可空。
+     * @param displaySourceLocation Diff 窗口显示的仓库坐标和相对目录，不参与路径或 Hash 校验。
      * @return 新建、重新激活或内容不变的中央 Revision 结果。
      * @throws IllegalStateException 下载快照与用户看到的 Hash 不一致，或中央工作目录存在未刷新漂移。
      * @throws IllegalArgumentException Skill 结构或名称无法安全进入中央平铺目录。
@@ -1482,6 +1498,8 @@ class CentralArtifactService(
         sourceDirectory: Path,
         installName: String,
         expectedContentHash: String,
+        approval: SkillCentralImportApproval? = null,
+        displaySourceLocation: String = sourceDirectory.toAbsolutePath().normalize().toString(),
     ): ArtifactImportResult {
         val sourcePath = sourceDirectory.toAbsolutePath().normalize()
         storage.validateSkillWorkingDirectory(sourcePath)
@@ -1496,6 +1514,8 @@ class CentralArtifactService(
             sourceProjectId = null,
             activationReason = "IMPORT_FROM_GITHUB_REPOSITORY",
             sourceChangedMessage = "仓库 Skill 在中央导入过程中发生变化，请刷新仓库列表后重试。",
+            approval = approval,
+            displaySourceLocation = displaySourceLocation,
         )
     }
 
@@ -1503,11 +1523,15 @@ class CentralArtifactService(
      * 把一个仍存在于最新扫描缓存中的项目 Skill 导入 local 中央库并激活。
      *
      * @param occurrence UI 选择的扫描缓存条目；导入前会同时复核缓存身份和实时内容 Hash。
+     * @param approval 更新同名中央 Skill 时的一次性确认；不替代项目缓存和外部依赖实时复核。
      * @return 新建 Revision、重新激活历史 Revision 或内容无变化的结果。
      * @throws IllegalStateException 扫描缓存已变化或文件实时 Hash 与缓存不一致时抛出。
      * @throws java.io.IOException 快照复制失败时抛出。数据库导入失败会删除本次新建的孤立快照。
      */
-    fun importLocalSkill(occurrence: SkillOccurrence): ArtifactImportResult {
+    fun importLocalSkill(
+        occurrence: SkillOccurrence,
+        approval: SkillCentralImportApproval? = null,
+    ): ArtifactImportResult {
         // 第一步：确认这个 UI 引用的扫描条目仍然“新鲜”——项目 ID、路径、Hash 都要和数据库
         // 里最新的扫描缓存一致，防止用户在旧的界面状态上误操作。
         val currentOccurrence = resolveCurrentOccurrence(occurrence)
@@ -1556,6 +1580,7 @@ class CentralArtifactService(
                 validateSourceBeforeCommit = {
                     validateSkillDependencySources(currentOccurrence, dependencies, expectedRootHash)
                 },
+                approval = approval,
             )
         } finally {
             assembly?.close()
@@ -1571,6 +1596,7 @@ class CentralArtifactService(
      *
      * @param source 用户环境扫描返回的物理 Skill 来源；必须包含安全内容指纹。
      * @param userHome 产生该扫描快照的规范化用户主目录，用于约束来源路径；测试可传临时目录。
+     * @param approval 更新同名中央 Skill 时的一次性确认；不替代用户目录边界与实时 Hash 校验。
      * @return 新建 Revision、重新激活历史 Revision 或内容无变化的结果。
      * @throws IllegalArgumentException 来源不是 Skill、越过用户目录、是链接或结构无效时抛出。
      * @throws IllegalStateException 来源内容相对扫描指纹发生变化时抛出。
@@ -1580,6 +1606,7 @@ class CentralArtifactService(
     fun importUserSkill(
         source: UserConfigurationArtifact,
         userHome: Path,
+        approval: SkillCentralImportApproval? = null,
     ): ArtifactImportResult {
         val (normalizedSource, expectedHash) = validateUserSkillSource(source, userHome)
         val currentHash = fileHasher.hash(normalizedSource)
@@ -1592,6 +1619,7 @@ class CentralArtifactService(
             sourceProjectId = null,
             activationReason = "IMPORT_FROM_USER",
             sourceChangedMessage = "用户级 Skill 在导入过程中发生变化，请重新扫描后再导入。",
+            approval = approval,
         )
     }
 
@@ -1852,6 +1880,8 @@ class CentralArtifactService(
      * @param sourceChangedMessage 第二次 Hash 不一致时面向用户的错误。
      * @param validateSourceBeforeCommit 项目外部依赖在提交前的额外实时复核；用户级普通 Skill 无依赖
      * 映射，使用默认空操作。
+     * @param approval 同名中央内容改变时的一次性确认；必须精确匹配当前中央、来源完整 Hash。
+     * @param displaySourceLocation Diff 窗口展示的来源说明；ZIP/仓库不暴露短生命周期临时目录。
      */
     private fun importValidatedSkillDirectory(
         fallbackName: String,
@@ -1861,6 +1891,8 @@ class CentralArtifactService(
         activationReason: String,
         sourceChangedMessage: String,
         validateSourceBeforeCommit: () -> Unit = {},
+        approval: SkillCentralImportApproval? = null,
+        displaySourceLocation: String = sourcePath.toAbsolutePath().normalize().toString(),
     ): ArtifactImportResult {
         storage.validateSkillWorkingDirectory(sourcePath)
 
@@ -1899,6 +1931,35 @@ class CentralArtifactService(
         }
         val existingRevision = revisions.firstOrNull { it.contentHash == currentHash }
         val nextRevision = (revisions.maxOfOrNull(ArtifactRevision::catalogRevision) ?: 0L) + 1L
+
+        if (existingArtifact != null && existingWorkingHash != currentHash) {
+            val approvalMatchesCurrentEvidence = approval?.let { candidate ->
+                candidate.artifactId == existingArtifact.id &&
+                    candidate.expectedCentralHash == existingWorkingHash &&
+                    candidate.incomingHash == currentHash
+            } == true
+            if (!approvalMatchesCurrentEvidence) {
+                // Diff 在任何历史快照或工作目录写入前生成。调用方取消确认时，中央库保持完全不变。
+                val differences = variantComparisonService.comparePaths(
+                    leftPath = sourcePath,
+                    rightPath = workingPath,
+                    expectedLeftHash = currentHash,
+                    expectedRightHash = existingWorkingHash,
+                    leftChangedMessage = sourceChangedMessage,
+                    rightChangedMessage = "中央 Skill 在生成导入 Diff 时发生变化，请刷新中央制品库后重试。",
+                )
+                throw SkillCentralImportConfirmationRequired(
+                    SkillCentralImportConflict(
+                        artifact = existingArtifact,
+                        incomingName = resolvedName,
+                        incomingLocation = displaySourceLocation,
+                        incomingHash = currentHash,
+                        centralHash = existingWorkingHash,
+                        files = differences,
+                    ),
+                )
+            }
+        }
         val snapshot = existingRevision?.let { revision ->
             // 重新激活历史版本时也重验标准路径与快照 Hash，不能只相信 SQLite 记录。
             require(

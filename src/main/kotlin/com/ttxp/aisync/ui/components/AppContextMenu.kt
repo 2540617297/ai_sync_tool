@@ -22,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -102,10 +103,17 @@ fun AppContextMenuArea(
     var pointerPosition by remember(key) { mutableStateOf<Offset?>(null) }
     var activeParentId by remember(key) { mutableStateOf<String?>(null) }
     val currentItems = items()
+    // contextMenuOpenDetector 的手势监听协程会按稳定业务 key 跨越多次重组。列表删除刷新时，行可能在
+    // isBusy=true 阶段重新进入组合；若协程直接捕获该次的 enabled/items/onOpen，界面恢复后仍可能沿用
+    // 旧的禁用回调，直到整行被销毁重建。通过最新状态引用读取事件发生时的值，保证连续删除、排序或
+    // 局部刷新后无需切换页面，也能立即再次打开右键菜单。
+    val latestEnabled by rememberUpdatedState(enabled)
+    val latestItems by rememberUpdatedState(currentItems)
+    val latestOnOpen by rememberUpdatedState(onOpen)
     Box(
         modifier = Modifier.contextMenuOpenDetector(key = key) { position ->
-            if (enabled && currentItems.isNotEmpty()) {
-                onOpen()
+            if (latestEnabled && latestItems.isNotEmpty()) {
+                latestOnOpen()
                 activeParentId = null
                 pointerPosition = position
             }

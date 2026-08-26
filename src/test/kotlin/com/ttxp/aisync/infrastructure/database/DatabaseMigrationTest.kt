@@ -13,8 +13,9 @@ import kotlin.test.assertTrue
 /** 验证正式 V1 基线与后续连续迁移能初始化、升级数据库，并保护已安装脚本的不可变性。 */
 class DatabaseMigrationTest {
     /**
-     * 场景：在完全空白目录首次打开 1.0.4 应用数据库。
-     * 预期：直接使用 B4 完整基线；所有业务表完整，V1～V4 历史连续且包含原迁移 SHA-256。
+     * 场景：在完全空白目录首次打开 1.0.5 应用数据库。
+     * 预期：直接使用 B4 完整基线；所有业务表完整，V1～V4 历史连续且包含原迁移 SHA-256，
+     * 实际安装版本记录当前程序版本而不是 B4 首次发布版本。
      */
     @Test
     fun `initializes complete schema through the latest migration`() {
@@ -80,7 +81,7 @@ class DatabaseMigrationTest {
                 assertEquals(listOf("1", "2", "3", "4"), migrationChecksums.map { it[0] })
                 assertTrue(migrationChecksums.all { row -> row[1].length == 64 })
                 assertEquals(listOf("1.0.0", "1.0.2", "1.0.2", "1.0.4"), migrationChecksums.map { it[2] })
-                assertTrue(migrationChecksums.all { row -> row[3] == "1.0.4" && row[4] == "BASELINE" })
+                assertTrue(migrationChecksums.all { row -> row[3] == "1.0.5" && row[4] == "BASELINE" })
                 connection.createStatement().use { statement ->
                     statement.executeQuery("SELECT version, checksum FROM schema_baseline_history").use { result ->
                         assertTrue(result.next())
@@ -109,7 +110,7 @@ class DatabaseMigrationTest {
     }
 
     /**
-     * 场景：现有 V1.0.1 数据库只安装冻结 V1，随后使用包含 V2～V4 的当前程序打开。
+     * 场景：现有 V1.0.1 数据库只安装冻结 V1，随后使用包含 V2～V4 的 V1.0.5 当前程序打开。
      * 预期：不使用空库基线，只依次追加 Skill/MCP/Rule 用户审计；V1 实际安装版本不被伪造。
      */
     @Test
@@ -145,10 +146,10 @@ class DatabaseMigrationTest {
                                 // 可以由冻结迁移定义可靠回填。
                                 Triple(1, null, "MIGRATION"),
                                 // V2/V3 首次发布于 1.0.2，V4 首次发布于 1.0.4；本数据库由当前
-                                // 1.0.4 应用实际执行这些迁移，两类版本事实不能混淆。
-                                Triple(2, "1.0.4", "MIGRATION"),
-                                Triple(3, "1.0.4", "MIGRATION"),
-                                Triple(4, "1.0.4", "MIGRATION"),
+                                // 1.0.5 应用实际执行这些迁移，两类版本事实不能混淆。
+                                Triple(2, "1.0.5", "MIGRATION"),
+                                Triple(3, "1.0.5", "MIGRATION"),
+                                Triple(4, "1.0.5", "MIGRATION"),
                             ),
                             rows,
                         )
@@ -167,7 +168,7 @@ class DatabaseMigrationTest {
     }
 
     /**
-     * 场景：V1.0.3 的空库已通过 B3 完整基线安装 V1～V3，随后由 V1.0.4 打开。
+     * 场景：V1.0.3 的空库已通过 B3 完整基线安装 V1～V3，随后由 V1.0.5 打开。
      * 预期：保留 B3 基线历史与原迁移校验和，只把 V4 作为 MIGRATION 追加；绝不会因为
      * 当前已提供 B4 就重建或覆盖旧库。
      */
@@ -212,7 +213,7 @@ class DatabaseMigrationTest {
                                 Triple(1, "BASELINE", "1.0.3"),
                                 Triple(2, "BASELINE", "1.0.3"),
                                 Triple(3, "BASELINE", "1.0.3"),
-                                Triple(4, "MIGRATION", "1.0.4"),
+                                Triple(4, "MIGRATION", "1.0.5"),
                             ),
                             rows,
                         )
